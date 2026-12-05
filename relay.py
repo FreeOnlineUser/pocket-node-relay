@@ -8,6 +8,7 @@ any client-side changes.
 """
 
 import argparse
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -466,6 +467,16 @@ setInterval(refreshStatus, 10000);
 
     def _handle_fetch(self):
         """Trigger chainstate fetch from a phone."""
+        # LAN only. Connections through the hidden service arrive from
+        # 127.0.0.1, so loopback is refused too: a fetch writes files and
+        # wipes the chainstate, which nobody over Tor should be able to start.
+        try:
+            client = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            client = None
+        if client is None or client.is_loopback or not client.is_private:
+            self._send_json(403, {"error": "Fetch can only be started from the local network"})
+            return
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode() if content_length > 0 else "{}"
         try:

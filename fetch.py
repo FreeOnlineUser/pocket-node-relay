@@ -216,6 +216,29 @@ def complete_session(host: str, port: int):
         print(f"  \u26a0\ufe0f  Failed to send completion signal: {e}")
 
 
+ALLOWED_PREFIXES = ("chainstate/", "blocks/", "indexes/")
+
+
+def is_allowed_path(path: str) -> bool:
+    """The manifest comes from the sending phone, so check every path before
+    writing it: without this a hostile sender could write anywhere the relay
+    user can, ~/.ssh/authorized_keys included."""
+    p = path.replace("\\", "/")
+    if not p or p.startswith("/") or "\0" in p:
+        return False
+    if any(seg in ("", ".", "..") for seg in p.split("/")):
+        return False
+    return p == "fee_estimates.dat" or p.startswith(ALLOWED_PREFIXES)
+
+
+def inside(dest: Path, data_dir: Path) -> bool:
+    try:
+        dest.resolve().relative_to(data_dir.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def download_one(host: str, port: int, file_path: str, dest: Path, 
                  file_size: int, tracker: ProgressTracker, file_mtime: int = None) -> bool:
     """Download a single file. Called from thread pool."""
@@ -326,7 +349,13 @@ def main():
     for file_info in files:
         file_path = file_info["path"]
         file_size = file_info["size"]
+        if not is_allowed_path(file_path):
+            print(f"Refusing manifest entry outside the allowed directories: {file_path!r}")
+            sys.exit(1)
         dest = data_dir / file_path
+        if not inside(dest, data_dir):
+            print(f"Refusing path that resolves outside {data_dir}: {file_path!r}")
+            sys.exit(1)
         manifest_paths.add(file_path)
 
         # Always re-download chainstate (consistency-critical, never skip)
