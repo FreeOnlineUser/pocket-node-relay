@@ -14,6 +14,8 @@ import logging
 import mimetypes
 import os
 import re
+import hmac
+import secrets
 import signal
 import sys
 import threading
@@ -22,6 +24,9 @@ from socketserver import ThreadingMixIn
 from pathlib import Path
 
 import yaml
+
+from fetch import public_peer_limits
+import share_auth
 
 __version__ = "0.1.0"
 
@@ -93,8 +98,12 @@ def has_block_filters(bitcoin_dir: Path) -> bool:
 ALLOWED_PREFIXES = ("chainstate/", "blocks/", "indexes/")
 
 
-def build_manifest(bitcoin_dir: Path, include_filters: bool = True) -> dict:
-    """Build file manifest matching ShareServer.kt output."""
+def build_manifest(bitcoin_dir: Path, include_filters: bool = True, hashes=None) -> dict:
+    """Build file manifest matching ShareServer.kt output.
+
+    With a share_auth.HashCache every entry also carries its SHA-256, which
+    phones check each file against.
+    """
     files = []
     total_size = 0
 
@@ -153,6 +162,11 @@ def build_manifest(bitcoin_dir: Path, include_filters: bool = True) -> dict:
                     size = f.stat().st_size
                     files.append({"path": rel, "size": size})
                     total_size += size
+
+    if hashes is not None:
+        for entry in files:
+            entry["sha256"] = hashes.sha256(entry["path"], bitcoin_dir / entry["path"])
+        hashes.save(keep={e["path"] for e in files})
 
     return {
         "files": files,
@@ -277,6 +291,8 @@ class RelayHandler(BaseHTTPRequestHandler):
     <h2>&#x1F4E5; Receive Update from Pocket Node</h2>
     <p style="color:#999;font-size:13px">Enter the IP of a phone running "Share The Freedom" to pull chainstate.</p>
     <input type="text" id="phone-ip" placeholder="e.g. 192.168.1.42">
+    <input type="text" id="phone-code" placeholder="Code under the phone's QR, e.g. ABCD-EFGH-JKLM-NPQR">
+    <input type="password" id="fetch-token" placeholder="Relay fetch token (fetch_token.txt)">
     <button class="btn btn-primary" id="fetch-btn" onclick="startFetch()">Fetch Chainstate</button>
     <div id="fetch-progress" class="hidden">
       <div class="progress-bar"><div class="progress-fill" id="progress-fill" style="width:0%"></div></div>
@@ -360,7 +376,9 @@ function startFetch() {
   document.getElementById("fetch-status").textContent = "Connecting to " + ip + "...";
   document.getElementById("progress-fill").style.width = "0%";
 
-  fetch("/fetch", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({host:ip})})
+  var key = document.getElementById("phone-code").value.trim();
+  var token = document.getElementById("fetch-token").value.trim();
+  fetch("/fetch", {method:"POST", headers:{"Content-Type":"application/json", "Authorization":"Bearer " + token}, body:JSON.stringify({host:ip, key:key})})
     .then(r => r.json())
     .then(d => {
       if (d.error) {
@@ -423,8 +441,9 @@ setInterval(refreshStatus, 10000);
             self._send_text(503, f"Max concurrent transfers reached ({max_concurrent}). Try again later.")
             return
 
-        manifest = build_manifest(bitcoin_dir)
-        self._send_json(200, manifest)
+        with self.server.manifest_lock:
+            manifest = build_manifest(bitcoin_dir, hashes=self.server.hashes)
+        self._send_signed(200, manifest)
 
     def _serve_status(self):
         """Extended status for the dashboard."""
@@ -466,7 +485,13 @@ setInterval(refreshStatus, 10000);
         self._send_json(200, status)
 
     def _handle_fetch(self):
-        """Trigger chainstate fetch from a phone."""
+        """Trigger chainstate fetch from a phone.
+
+        Needs the relay's fetch token (fetch_token.txt beside relay.py) as
+        "Authorization: Bearer <token>", and the sharing phone's code as "key",
+        so neither another device on the network nor a fake phone can replace
+        the chainstate this relay serves to everyone.
+        """
         # LAN only. Connections through the hidden service arrive from
         # 127.0.0.1, so loopback is refused too: a fetch writes files and
         # wipes the chainstate, which nobody over Tor should be able to start.
@@ -477,12 +502,22 @@ setInterval(refreshStatus, 10000);
         if client is None or client.is_loopback or not client.is_private:
             self._send_json(403, {"error": "Fetch can only be started from the local network"})
             return
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not token or not hmac.compare_digest(token, self.server.fetch_token):
+            self._send_json(401, {"error": "Fetch token missing or wrong (see fetch_token.txt on the relay)"})
+            return
         content_length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(content_length).decode() if content_length > 0 else "{}"
         try:
             data = json.loads(body)
         except Exception:
             self._send_json(400, {"error": "Invalid JSON"})
+            return
+
+        key = share_auth.normalize_code(data.get("key"))
+        if not key:
+            self._send_json(400, {"error": "Missing or malformed 'key': the code shown on the sharing phone"})
             return
 
         host = data.get("host", "").strip()
@@ -509,6 +544,7 @@ setInterval(refreshStatus, 10000);
                     "--port", str(port),
                     "-c", "config.yaml",
                     "--clean", "-j", "4",
+                    "--key", key,
                 ]
                 if no_filters:
                     cmd.append("--no-filters")
@@ -554,7 +590,7 @@ setInterval(refreshStatus, 10000);
                 data = {}
         else:
             data = {}
-        self._send_json(200, data)
+        self._send_signed(200, public_peer_limits(data))
 
     def _serve_file(self, relative_path: str):
         # Security: prevent path traversal
@@ -609,6 +645,17 @@ setInterval(refreshStatus, 10000);
 
     # -- Helpers --
 
+    def _send_signed(self, code: int, data: dict):
+        """JSON signed with the relay's share code, for phones to check."""
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header(share_auth.MAC_HEADER, share_auth.mac(self.server.share_code, body))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data).encode()
         self.send_response(code)
@@ -640,6 +687,12 @@ class RelayHTTPServer(ThreadingMixIn, HTTPServer):
         self._transfers_lock = threading.Lock()
         self.onion_address = None
         self.fetch_status = None
+        here = Path(__file__).parent
+        # Phones need this code (it's in the startup QR) to accept the relay's files
+        self.share_code = share_auth.load_or_create_secret(here / "relay_key.txt", share_auth.new_code)
+        self.fetch_token = share_auth.load_or_create_secret(here / "fetch_token.txt", lambda: secrets.token_hex(16))
+        self.hashes = share_auth.HashCache(here / "hash_cache.json")
+        self.manifest_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +764,16 @@ def main():
     # Start server
     server = RelayHTTPServer((host, port), RelayHandler, relay_config=cfg)
 
+    # Hash everything once in the background so the first phone doesn't wait
+    def warm_hashes():
+        try:
+            with server.manifest_lock:
+                build_manifest(bitcoin_dir, hashes=server.hashes)
+            logger.info("File hashes ready")
+        except Exception as e:
+            logger.warning(f"Could not hash files yet: {e}")
+    threading.Thread(target=warm_hashes, daemon=True).start()
+
     # Store onion address if available
     if tor_cfg.get("enabled"):
         hs_dir2 = Path(tor_cfg.get("hidden_service_dir", "/var/lib/tor/pocket-relay"))
@@ -731,7 +794,7 @@ def main():
     onion = getattr(server, "onion_address", None)
     if onion:
         qr_payload = json.dumps(
-            {"host": onion, "port": tor_cfg.get("hidden_service_port", 8432)},
+            {"host": onion, "port": tor_cfg.get("hidden_service_port", 8432), "key": server.share_code},
             separators=(",", ":"),
         )
         try:

@@ -13,8 +13,10 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -24,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import yaml
+
+import share_auth
 
 # ---------------------------------------------------------------------------
 # Shared progress state for parallel downloads
@@ -145,11 +149,30 @@ def get_info(host: str, port: int) -> dict:
         sys.exit(1)
 
 
-def get_manifest(host: str, port: int) -> dict:
+def read_signed(resp, key: str) -> bytes:
+    """Body of a response signed with the sharing phone's code, or exit."""
+    body = resp.read()
+    sig = resp.headers.get(share_auth.MAC_HEADER)
+    if not sig:
+        print("The phone runs an older Pocket Node that doesn't sign its files. Update it first.")
+        sys.exit(1)
+    if not share_auth.verify(key, body, sig):
+        print("The code doesn't match this phone. Check the code under its QR.")
+        sys.exit(1)
+    return body
+
+
+def get_manifest(host: str, port: int, key: str) -> dict:
     url = f"http://{host}:{port}/manifest"
     try:
-        req = urllib.request.urlopen(url, timeout=30)
-        return json.loads(req.read())
+        # The phone hashes every file before it answers, which takes minutes
+        req = urllib.request.urlopen(url, timeout=31 * 60)
+        manifest = json.loads(read_signed(req, key))
+        for entry in manifest["files"]:
+            if not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
+                print(f"Manifest entry without a hash: {entry.get('path')!r}")
+                sys.exit(1)
+        return manifest
     except urllib.error.HTTPError as e:
         if e.code == 503:
             print(f"Server busy: {e.read().decode()}")
@@ -161,11 +184,37 @@ def get_manifest(host: str, port: int) -> dict:
         sys.exit(1)
 
 
-def fetch_peer_limits(host: str, port: int, data_dir: Path):
+_NODE_ID = re.compile(r"^0[23][0-9a-f]{64}$")
+
+
+def public_peer_limits(limits: dict) -> dict:
+    """Keep only the channel minimums peers announced when they rejected an open.
+
+    A phone's store also records channels that really opened (marked _ceiling),
+    and those reveal who the phone has channels with and for how much.
+    """
+    out = {}
+    for key, value in limits.items():
+        if not _NODE_ID.match(key):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            continue
+        if limits.get(f"{key}_ceiling") is True:
+            continue
+        out[key] = int(value)
+        out[f"{key}_floor"] = limits.get(f"{key}_floor") is True
+    return out
+
+
+def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
     url = f"http://{host}:{port}/peer-limits"
     try:
         req = urllib.request.urlopen(url, timeout=5)
-        limits = json.loads(req.read())
+        body = req.read()
+        if not share_auth.verify(key, body, req.headers.get(share_auth.MAC_HEADER)):
+            print("  Ignoring unsigned peer limits")
+            return
+        limits = public_peer_limits(json.loads(body))
         if limits:
             limits_file = Path("peer_limits.json")
             existing = {}
@@ -187,7 +236,7 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path):
                     if old is None or (isinstance(old, (int, float)) and value > old):
                         existing[key] = value
                         merged += 1
-            limits_file.write_text(json.dumps(existing, indent=2))
+            limits_file.write_text(json.dumps(public_peer_limits(existing), indent=2))
             if merged:
                 print(f"  Merged {merged} peer channel limits")
     except Exception:
@@ -240,7 +289,8 @@ def inside(dest: Path, data_dir: Path) -> bool:
 
 
 def download_one(host: str, port: int, file_path: str, dest: Path, 
-                 file_size: int, tracker: ProgressTracker, file_mtime: int = None) -> bool:
+                 file_size: int, tracker: ProgressTracker, file_mtime: int = None,
+                 sha256: str = None) -> bool:
     """Download a single file. Called from thread pool."""
     thread_id = threading.get_ident()
     url = f"http://{host}:{port}/file/{file_path}"
@@ -251,6 +301,7 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
         req = urllib.request.urlopen(url, timeout=60)
         buf_size = 65536
         downloaded = 0
+        digest = hashlib.sha256()
 
         with open(dest, "wb") as f:
             while True:
@@ -258,9 +309,13 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
                 if not chunk:
                     break
                 f.write(chunk)
+                digest.update(chunk)
                 downloaded += len(chunk)
                 if downloaded % (256 * 1024) < buf_size:
                     tracker.update_file(thread_id, downloaded)
+
+        if digest.hexdigest() != sha256:
+            raise ValueError(f"hash mismatch on {file_path}")
 
         # Set local mtime to match source (for future incremental checks)
         if file_mtime is not None:
@@ -289,10 +344,15 @@ def main():
     parser.add_argument("--clean", action="store_true", help="Delete existing data before downloading")
     parser.add_argument("--full", action="store_true", help="Re-download all files (default: incremental, skip unchanged)")
     parser.add_argument("--parallel", "-j", type=int, default=4, help="Parallel downloads (default: 4)")
+    parser.add_argument("--key", required=True, help="The code shown under the sharing phone's QR")
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     data_dir = Path(cfg["bitcoin_datadir"]).expanduser()
+    key = share_auth.normalize_code(args.key)
+    if not key:
+        print("--key must be the 16-character code shown under the phone's QR")
+        sys.exit(1)
 
     # Connect and show info
     print(f"Connecting to {args.host}:{args.port}...")
@@ -307,7 +367,7 @@ def main():
 
     # Get manifest
     print("Fetching file list...")
-    manifest = get_manifest(args.host, args.port)
+    manifest = get_manifest(args.host, args.port, key)
     files = manifest["files"]
     total_size = manifest["totalSize"]
 
@@ -339,7 +399,7 @@ def main():
     data_dir.mkdir(parents=True, exist_ok=True)
 
     # Fetch peer limits
-    fetch_peer_limits(args.host, args.port, data_dir)
+    fetch_peer_limits(args.host, args.port, data_dir, key)
 
     # Build download list — incremental by default (skip unchanged files)
     manifest_paths = set()
@@ -360,7 +420,8 @@ def main():
 
         # Always re-download chainstate (consistency-critical, never skip)
         is_critical = file_path.startswith("chainstate/") or file_path.startswith("blocks/index/")
-        if not is_critical and not args.full and dest.exists() and dest.stat().st_size == file_size:
+        if (not is_critical and not args.full and dest.exists() and dest.stat().st_size == file_size
+                and share_auth.sha256_file(dest) == file_info["sha256"]):
             # Also check lastModified if the manifest provides it
             file_mtime = file_info.get("lastModified")
             if file_mtime is not None:
@@ -392,6 +453,7 @@ def main():
     start_session(args.host, args.port, len(download_list))
 
     # Parallel download
+    hashes = {fi["path"]: fi["sha256"] for fi in files}
     tracker = ProgressTracker(len(files), total_size)
     tracker.skipped_files = skip_count
     tracker.skipped_bytes = skip_bytes
@@ -399,7 +461,8 @@ def main():
     with ThreadPoolExecutor(max_workers=args.parallel) as pool:
         futures = {}
         for file_path, file_size, dest, file_mtime in download_list:
-            fut = pool.submit(download_one, args.host, args.port, file_path, dest, file_size, tracker, file_mtime)
+            fut = pool.submit(download_one, args.host, args.port, file_path, dest, file_size, tracker, file_mtime,
+                              hashes[file_path])
             futures[fut] = file_path
 
         for fut in as_completed(futures):

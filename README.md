@@ -17,9 +17,32 @@ Serves validated Bitcoin chainstate over Tor so Pocket Node phones can bootstrap
 |---|---|
 | `GET /` | Landing page (browser-friendly) |
 | `GET /info` | Node info: height, version, filters |
-| `GET /manifest` | File list with sizes for download planning |
+| `GET /manifest` | File list with sizes and a SHA-256 per file, signed (see below) |
 | `GET /file/{path}` | Individual file download |
-| `GET /peer-limits` | Learned channel opening minimums |
+| `GET /peer-limits` | Channel minimums peers announced when rejecting an open, signed |
+| `POST /fetch` | Pull a new chainstate from a sharing phone (local network, token needed) |
+
+## Codes and signatures
+
+Phones only accept files they can check. The relay keeps a 16-character code
+in `relay_key.txt` (created on first start) and prints it in the startup QR,
+`{"host": "<onion>", "port": 8432, "key": "<code>"}`. It signs `/manifest`
+and `/peer-limits` with HMAC-SHA256 keyed by that code (header `X-Pocket-Mac`),
+and the manifest lists a SHA-256 for every file. Hashes are cached in
+`hash_cache.json` and rebuilt in the background after a fetch.
+
+To refresh the relay from a phone, open "Share The Freedom" on the phone and
+note the code under its QR, then from the local network:
+
+```bash
+curl -X POST http://<relay-ip>:8432/fetch \
+  -H "Authorization: Bearer $(cat fetch_token.txt)" \
+  -d '{"host": "<phone-ip>", "key": "<code from the phone>"}'
+```
+
+`fetch_token.txt` is created on first start, readable only by the relay user.
+The fetch checks the phone's signature before it removes anything, and every
+file's hash as it arrives.
 
 ## Requirements
 

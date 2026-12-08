@@ -4,3 +4,6 @@ venv/
 __pycache__/
 *.pyc
 .env
+relay_key.txt
+fetch_token.txt
+hash_cache.json
