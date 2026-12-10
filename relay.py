@@ -445,6 +445,14 @@ setInterval(refreshStatus, 10000);
             manifest = build_manifest(bitcoin_dir, hashes=self.server.hashes)
         self._send_signed(200, manifest)
 
+    def _from_lan(self) -> bool:
+        """True for a caller on the local network. Hidden-service visitors arrive from 127.0.0.1."""
+        try:
+            client = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        return client.is_private and not client.is_loopback
+
     def _serve_status(self):
         """Extended status for the dashboard."""
         cfg = self.server.relay_config
@@ -474,7 +482,7 @@ setInterval(refreshStatus, 10000);
         status = {
             "fileCount": manifest["fileCount"],
             "totalSize": manifest["totalSize"],
-            "lanAddress": lan_ip,
+            "lanAddress": lan_ip if self._from_lan() else "",
             "onionAddress": self.server.onion_address,
             "lastFetched": last_fetched,
             "fetchState": self.server.fetch_status.get("state", "idle") if self.server.fetch_status else "idle",

@@ -139,11 +139,25 @@ def format_speed(bps: float) -> str:
         return f"{bps / (1024 * 1024):.1f} MB/s"
 
 
+# A full node's file list is about 300 KB; nothing the phone sends as JSON is near these.
+MAX_INFO_BYTES = 64 * 1024
+MAX_SIGNED_BYTES = 8 * 1024 * 1024
+MAX_FILE_BYTES = 1 << 30
+
+
+def read_capped(resp, limit: int) -> bytes:
+    """Read a whole body, refusing one longer than limit whatever length it declares."""
+    body = resp.read(limit + 1)
+    if len(body) > limit:
+        raise ValueError(f"reply larger than {limit} bytes")
+    return body
+
+
 def get_info(host: str, port: int) -> dict:
     url = f"http://{host}:{port}/info"
     try:
         req = urllib.request.urlopen(url, timeout=5)
-        return json.loads(req.read())
+        return json.loads(read_capped(req, MAX_INFO_BYTES))
     except Exception as e:
         print(f"Failed to connect to {host}:{port}: {e}")
         sys.exit(1)
@@ -151,7 +165,11 @@ def get_info(host: str, port: int) -> dict:
 
 def read_signed(resp, key: str) -> bytes:
     """Body of a response signed with the sharing phone's code, or exit."""
-    body = resp.read()
+    try:
+        body = read_capped(resp, MAX_SIGNED_BYTES)
+    except ValueError as e:
+        print(f"The phone's reply was too large: {e}")
+        sys.exit(1)
     sig = resp.headers.get(share_auth.MAC_HEADER)
     if not sig:
         print("The phone runs an older Pocket Node that doesn't sign its files. Update it first.")
@@ -308,9 +326,12 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
                 chunk = req.read(buf_size)
                 if not chunk:
                     break
+                downloaded += len(chunk)
+                # The signed list fixes the size; more than that is not the file
+                if downloaded > file_size:
+                    raise ValueError(f"{file_path} is longer than the phone listed")
                 f.write(chunk)
                 digest.update(chunk)
-                downloaded += len(chunk)
                 if downloaded % (256 * 1024) < buf_size:
                     tracker.update_file(thread_id, downloaded)
 
@@ -527,6 +548,9 @@ def main():
     print(f"  Height:   {info.get('chainHeight', 0):,} (saved to chain_height.json)")
 
     print()
+    if tracker.failed:
+        # The relay reads the exit status: a partial copy must not be reported as done
+        sys.exit(1)
     print("The relay is now ready to serve this chainstate to other phones.")
     print(f"  .onion address: check /var/lib/tor/pocket-relay/hostname")
 
