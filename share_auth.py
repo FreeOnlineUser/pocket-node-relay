@@ -86,11 +86,13 @@ class HashCache:
 
     def sha256(self, rel: str, file: Path) -> str:
         st = file.stat()
-        key = [st.st_size, st.st_mtime_ns]
+        # The inode is part of the identity: a fetch can replace a file with one of
+        # the same size and the same sender-supplied mtime, but not the same inode
+        key = [st.st_size, st.st_mtime_ns, st.st_ino]
         with self.lock:
             hit = self.entries.get(rel)
-        if hit and hit[:2] == key:
-            return hit[2]
+        if hit and len(hit) == 4 and hit[:3] == key:
+            return hit[3]
         digest = sha256_file(file)
         with self.lock:
             self.entries[rel] = key + [digest]
@@ -103,3 +105,21 @@ class HashCache:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(self.entries))
             tmp.replace(self.path)
+
+
+# The served copy lives in a generation folder inside the data directory, and
+# "current" is a link to the one in use. Switching that link is a single atomic
+# step, so a reader sees the whole old copy or the whole new one, never a mix.
+CURRENT_LINK = "current"
+GENERATION_PREFIX = "gen-"
+
+
+def live_dir(data_dir: Path) -> Path:
+    """The folder holding the copy being served. Before the first staged fetch
+    that is the data directory itself."""
+    link = data_dir / CURRENT_LINK
+    if link.is_symlink():
+        target = os.readlink(link)
+        if "/" not in target and target.startswith(GENERATION_PREFIX):
+            return data_dir / target
+    return data_dir

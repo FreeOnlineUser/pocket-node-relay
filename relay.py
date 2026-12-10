@@ -17,6 +17,7 @@ import re
 import hmac
 import secrets
 import signal
+import socket
 import sys
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -48,7 +49,8 @@ def load_config(path: str = "config.yaml") -> dict:
 # ---------------------------------------------------------------------------
 
 def get_bitcoin_dir(cfg: dict) -> Path:
-    return Path(cfg["bitcoin_datadir"]).expanduser()
+    # Resolved once per request, so one request sees one generation throughout
+    return share_auth.live_dir(Path(cfg["bitcoin_datadir"]).expanduser())
 
 
 def get_chain_height(bitcoin_dir: Path) -> int:
@@ -186,6 +188,32 @@ class RelayHandler(BaseHTTPRequestHandler):
     # Socket timeout for every read and write. Without it a client that stops
     # reading mid-download holds its thread and its transfer slot for ever.
     timeout = 60
+
+    # The socket timeout only bounds the gap between bytes, so a client sending
+    # one header byte at a time could sit on a thread for days. The whole
+    # request head has to arrive within this many seconds.
+    HEAD_DEADLINE = 30
+
+    def setup(self):
+        super().setup()
+        self._head_timer = threading.Timer(self.HEAD_DEADLINE, self._abort_slow_head)
+        self._head_timer.daemon = True
+        self._head_timer.start()
+
+    def _abort_slow_head(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self._head_timer.cancel()
+        return ok
+
+    def finish(self):
+        self._head_timer.cancel()
+        super().finish()
 
     def log_message(self, format, *args):
         logger.info(format % args)
@@ -358,9 +386,13 @@ function refreshStatus() {
     document.getElementById("totalsize").textContent = formatBytes(d.totalSize);
     document.getElementById("updated").textContent = d.lastFetched || "never";
     // LAN QR
-    var lanUrl = "http://" + d.lanAddress + ":8432";
-    document.getElementById("lan-addr").textContent = d.lanAddress + ":8432";
-    makeQR("qr-lan", lanUrl, 160);
+    if (d.lanAddress) {
+      var lanUrl = "http://" + d.lanAddress + ":8432";
+      document.getElementById("lan-addr").textContent = d.lanAddress + ":8432";
+      makeQR("qr-lan", lanUrl, 160);
+    } else {
+      document.getElementById("lan-addr").textContent = "(shown on the local network only)";
+    }
     // Tor QR
     if (d.onionAddress) {
       var torUrl = "http://" + d.onionAddress;
@@ -700,11 +732,33 @@ class RelayHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    # Every connection gets a thread, so there is a ceiling on how many are open
+    MAX_CONNECTIONS = 96
+
+    def process_request(self, request, client_address):
+        with self._conn_lock:
+            full = self._open_connections >= self.MAX_CONNECTIONS
+            if not full:
+                self._open_connections += 1
+        if full:
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._conn_lock:
+                self._open_connections -= 1
+
     def __init__(self, *args, relay_config=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.relay_config = relay_config or {}
         self.active_transfers = 0
         self._transfers_lock = threading.Lock()
+        self._open_connections = 0
+        self._conn_lock = threading.Lock()
         self.onion_address = None
         self.fetch_status = None
         here = Path(__file__).parent

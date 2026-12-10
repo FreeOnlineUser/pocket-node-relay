@@ -144,10 +144,38 @@ MAX_INFO_BYTES = 64 * 1024
 MAX_SIGNED_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 1 << 30
 
-# Folders inside the data directory that hold a copy being built or retired.
-# The relay never lists or serves them.
-STAGE_DIR = ".incoming"
-OLD_DIR = ".old"
+MAX_FILES = 20000
+MAX_TOTAL_BYTES = 80 << 30
+# Left free on the disk whatever the phone's list says
+FREE_RESERVE_BYTES = 2 << 30
+
+
+def manifest_problem(files) -> str | None:
+    """Why a file list must be refused, or None. Checked before anything is created."""
+    if not isinstance(files, list) or len(files) > MAX_FILES:
+        return "too many files"
+    seen = set()
+    total = 0
+    for f in files:
+        path, size = f.get("path"), f.get("size")
+        if not isinstance(path, str) or not is_allowed_path(path):
+            return f"unexpected path {path!r}"
+        # bool is an int in Python, so the type is checked exactly
+        if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
+            return f"bad size for {path!r}"
+        key = path.replace("\\", "/")
+        if key in seen:
+            return f"{path!r} is listed twice"
+        seen.add(key)
+        total += size
+    if total > MAX_TOTAL_BYTES:
+        return "total size too large"
+    for needed in ("chainstate/CURRENT", "blocks/index/CURRENT"):
+        if needed not in seen:
+            return f"no {needed}"
+    if not any(p.startswith("chainstate/MANIFEST-") for p in seen):
+        return "no chainstate manifest"
+    return None
 
 
 def read_capped(resp, limit: int) -> bytes:
@@ -198,7 +226,8 @@ def get_manifest(host: str, port: int, key: str) -> dict:
         return manifest
     except urllib.error.HTTPError as e:
         if e.code == 503:
-            print(f"Server busy: {e.read().decode()}")
+            # An error body is not signed, so only a short piece of it is read
+            print(f"Server busy: {e.read(300).decode(errors='replace')}")
         else:
             print(f"Failed to get manifest: HTTP {e.code}")
         sys.exit(1)
@@ -326,7 +355,8 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
         downloaded = 0
         digest = hashlib.sha256()
 
-        with open(dest, "wb") as f:
+        part = dest.with_name(dest.name + f".part{thread_id}")
+        with open(part, "xb") as f:
             while True:
                 chunk = req.read(buf_size)
                 if not chunk:
@@ -346,16 +376,19 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
         # Set local mtime to match source (for future incremental checks)
         if file_mtime is not None:
             mtime_sec = file_mtime / 1000.0
-            os.utime(dest, (mtime_sec, mtime_sec))
+            os.utime(part, (mtime_sec, mtime_sec))
+        os.rename(part, dest)
 
         tracker.finish_file(thread_id, file_size)
         return True
     except Exception:
         tracker.fail_file(thread_id, file_path)
-        # Remove partial file
+        # Remove the partial download. dest itself is never touched here: it is
+        # either absent or a link to a file in the served copy.
         try:
-            if dest.exists():
-                dest.unlink()
+            part = dest.with_name(dest.name + f".part{thread_id}")
+            if part.exists():
+                part.unlink()
         except Exception:
             pass
         return False
@@ -406,19 +439,38 @@ def main():
 
     # Checked before anything local is wiped: an empty or absurd list would
     # otherwise delete the chainstate and put nothing in its place
-    sizes_ok = all(isinstance(f.get("size"), int) and 0 <= f["size"] <= MAX_FILE_BYTES for f in files)
-    if not sizes_ok or len(files) > 20000 or not any(f["path"].startswith("chainstate/") for f in files):
-        print("The phone's file list is not valid. Nothing was changed.")
+    problem = manifest_problem(files)
+    if problem:
+        print(f"The phone's file list is not valid ({problem}). Nothing was changed.")
         sys.exit(1)
+    total_size = sum(f["size"] for f in files)
 
     # Nothing live is touched until every file has arrived and passed its hash.
-    # The new copy is built in a staging folder beside the served one, so the
-    # relay keeps serving the old copy meanwhile and keeps it if this fetch fails.
+    # The new copy is built in its own generation folder beside the served one
+    # (share_auth.live_dir), so the relay keeps serving the old copy meanwhile
+    # and keeps it if this fetch fails.
+    import fcntl
     import shutil
     data_dir.mkdir(parents=True, exist_ok=True)
-    stage = data_dir / STAGE_DIR
-    if stage.exists():
-        shutil.rmtree(stage)
+
+    # One fetch at a time per data directory, whoever started it
+    lock_file = open(data_dir / ".fetch.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Another fetch is already running on this data directory.")
+        sys.exit(1)
+
+    live = share_auth.live_dir(data_dir)
+    # Clear out anything an earlier fetch left behind, never the copy in use
+    for leftover in data_dir.iterdir():
+        stale_gen = leftover.name.startswith(share_auth.GENERATION_PREFIX) and leftover != live
+        if stale_gen or leftover.name in (".incoming", ".old", ".current.tmp"):
+            if leftover.is_dir() and not leftover.is_symlink():
+                shutil.rmtree(leftover)
+            else:
+                leftover.unlink()
+    stage = data_dir / f"{share_auth.GENERATION_PREFIX}{int(time.time())}-{os.getpid()}"
     stage.mkdir()
 
     # Fetch peer limits
@@ -441,16 +493,16 @@ def main():
             sys.exit(1)
         dest.parent.mkdir(parents=True, exist_ok=True)
 
-        live = data_dir / file_path
+        live_file = live / file_path
         # Chainstate and block index always come fresh, as one matched set
         is_critical = file_path.startswith("chainstate/") or file_path.startswith("blocks/index/")
-        if (not is_critical and not args.full and live.is_file() and not live.is_symlink()
-                and live.stat().st_size == file_size
-                and share_auth.sha256_file(live) == file_info["sha256"]):
+        if (not is_critical and not args.full and live_file.is_file() and not live_file.is_symlink()
+                and live_file.stat().st_size == file_size
+                and share_auth.sha256_file(live_file) == file_info["sha256"]):
             try:
-                os.link(live, dest)
+                os.link(live_file, dest)
             except OSError:
-                shutil.copy2(live, dest)
+                shutil.copy2(live_file, dest)
             skip_bytes += file_size
             skip_count += 1
             continue
@@ -460,6 +512,11 @@ def main():
         print(f"  Reusing {skip_count} unchanged files ({format_bytes(skip_bytes)})")
 
     remaining = sum(s for _, s, _, _ in download_list)
+    free = shutil.disk_usage(data_dir).free
+    if remaining + FREE_RESERVE_BYTES > free:
+        shutil.rmtree(stage, ignore_errors=True)
+        print(f"Not enough free space: {format_bytes(remaining)} to download, {format_bytes(free)} free.")
+        sys.exit(1)
     print(f"  Downloading {len(download_list)} files ({format_bytes(remaining)})")
     print(f"  Parallel: {args.parallel} connections")
     print()
@@ -497,20 +554,38 @@ def main():
     complete_session(args.host, args.port)
 
     if not tracker.failed:
-        # Every file is in place and verified: swap the staged copy in. Each top
-        # folder moves in one rename, and the old one is removed afterwards.
-        old = data_dir / OLD_DIR
-        if old.exists():
-            shutil.rmtree(old)
-        old.mkdir()
-        for name in sorted(p.name for p in stage.iterdir()):
-            live = data_dir / name
-            if live.exists():
-                os.rename(live, old / name)
-            os.rename(stage / name, live)
-        shutil.rmtree(old)
-        shutil.rmtree(stage)
+        # Every file is in place and verified. Point "current" at the new
+        # generation: one rename, so readers never see part of each copy.
+        tmp_link = data_dir / ".current.tmp"
+        if tmp_link.is_symlink() or tmp_link.exists():
+            tmp_link.unlink()
+        os.symlink(stage.name, tmp_link)
+        os.replace(tmp_link, data_dir / share_auth.CURRENT_LINK)
+        dir_fd = os.open(data_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
         print("  New copy is now the one being served")
+
+        # Retire the copy that was in use. Files the new copy reused are hard
+        # links, so removing the old names frees only what really changed.
+        if live == data_dir:
+            for name in ("chainstate", "blocks", "indexes"):
+                if (data_dir / name).is_dir():
+                    shutil.rmtree(data_dir / name)
+            if (data_dir / "fee_estimates.dat").is_file():
+                (data_dir / "fee_estimates.dat").unlink()
+        else:
+            shutil.rmtree(live, ignore_errors=True)
+
+        # Height and freshness describe the copy now served, so they are only
+        # written once it is
+        Path("chain_height.json").write_text(json.dumps({
+            "chainHeight": info.get("chainHeight", 0),
+            "version": info.get("version", "unknown"),
+            "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }, indent=2))
     else:
         shutil.rmtree(stage, ignore_errors=True)
         print("  The served copy was left as it was")
@@ -531,14 +606,6 @@ def main():
     print(f"  Total:      {format_bytes(total_done)} / {format_bytes(total_size)}")
     print(f"  Stored:     {data_dir}")
     print()
-    # Save chain height for the relay to serve
-    height_file = Path("chain_height.json")
-    height_file.write_text(json.dumps({
-        "chainHeight": info.get("chainHeight", 0),
-        "version": info.get("version", "unknown"),
-        "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-    }, indent=2))
-    print(f"  Height:   {info.get('chainHeight', 0):,} (saved to chain_height.json)")
 
     print()
     if tracker.failed:
