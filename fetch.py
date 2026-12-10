@@ -399,6 +399,13 @@ def main():
 
     print(f"  {len(files)} files, {format_bytes(total_size)} total")
 
+    # Checked before anything local is wiped: an empty or absurd list would
+    # otherwise delete the chainstate and put nothing in its place
+    sizes_ok = all(isinstance(f.get("size"), int) and 0 <= f["size"] <= MAX_FILE_BYTES for f in files)
+    if not sizes_ok or len(files) > 20000 or not any(f["path"].startswith("chainstate/") for f in files):
+        print("The phone's file list is not valid. Nothing was changed.")
+        sys.exit(1)
+
     # Always wipe chainstate + blocks/index — these are consistency-critical
     # and must come from the same snapshot
     import shutil
