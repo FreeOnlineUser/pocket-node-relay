@@ -1,10 +1,9 @@
 # Pocket Node Relay Configuration
 
-# Bitcoin Core data directory
-bitcoin_datadir: /home/relay/.bitcoin
-
-# bitcoind binary path (leave empty to use PATH)
-bitcoind_path: ""
+# Folder the relay keeps its served copy in (chainstate, blocks, filters).
+# It must belong to the relay alone. Do not point it at the data directory
+# of a running bitcoind: a fetch replaces everything in it.
+bitcoin_datadir: /home/relay/relay-data
 
 # Relay HTTP server
 server:

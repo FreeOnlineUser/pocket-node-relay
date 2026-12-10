@@ -799,7 +799,7 @@ def main():
     chainstate_dir = bitcoin_dir / "chainstate"
     if not chainstate_dir.exists():
         logger.warning(f"Chainstate directory not found: {chainstate_dir}")
-        logger.warning("The relay will start but has nothing to serve until bitcoind syncs.")
+        logger.warning("The relay will start but has nothing to serve until a copy is fetched from a phone (POST /fetch).")
 
     # Server config
     host = args.host or cfg.get("server", {}).get("host", "127.0.0.1")

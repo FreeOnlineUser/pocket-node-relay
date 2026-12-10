@@ -394,6 +394,30 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
         return False
 
 
+def bitcoind_holds(data_dir: Path) -> bool:
+    """True when a running bitcoind has this folder as its data directory.
+
+    Bitcoin Core keeps a write lock on <datadir>/.lock for as long as it runs.
+    The relay's folder is a served copy, not a node's data directory: a fetch
+    replaces chainstate and blocks, which must never happen under a live node.
+    """
+    import fcntl
+    try:
+        fd = os.open(data_dir / ".lock", os.O_RDWR)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.lockf(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch chainstate from a phone's ShareServer")
     parser.add_argument("host", help="Phone IP address or hostname")
@@ -411,6 +435,10 @@ def main():
     key = share_auth.normalize_code(args.key)
     if not key:
         print("--key must be the 16-character code shown under the phone's QR")
+        sys.exit(1)
+    if bitcoind_holds(data_dir):
+        print(f"A bitcoind is running on {data_dir}. The relay needs a folder of its own "
+              "(bitcoin_datadir in config.yaml). Nothing was changed.")
         sys.exit(1)
 
     # Connect and show info

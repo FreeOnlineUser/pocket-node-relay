@@ -2,11 +2,11 @@
 
 Headless chainstate relay server for [Bitcoin Pocket Node](https://github.com/FreeOnlineUser/bitcoin-pocket-node).
 
-Serves validated Bitcoin chainstate over Tor so Pocket Node phones can bootstrap a full node without trusting a third party. Speaks the same HTTP protocol as the phone-to-phone sharing feature.
+Serves a copy of the Bitcoin chainstate over Tor so Pocket Node phones can bootstrap from a relay you run yourself. Speaks the same HTTP protocol as the phone-to-phone sharing feature.
 
 ## What It Does
 
-- Runs a pruned `bitcoind` and keeps chainstate current
+- Holds a copy of the chainstate and recent blocks fetched from a phone that is sharing (`POST /fetch`)
 - Serves chainstate snapshots via the same HTTP API the app uses for phone-to-phone sharing
 - Exposes the server as a Tor hidden service (`.onion` address)
 - Pocket Node's existing `ShareClient` connects without modification
@@ -48,7 +48,6 @@ file's hash as it arrives.
 
 - Linux (Debian 12 recommended)
 - Python 3.10+
-- Bitcoin Core (bitcoind)
 - Tor
 
 ## Quick Start
@@ -64,19 +63,31 @@ sudo ./install.sh
 
 # Configure
 cp config.example.yaml config.yaml
-nano config.yaml  # Set your bitcoind path
+nano config.yaml
 
 # Run
-python3 relay.py
+./venv/bin/python3 relay.py -c config.yaml
 ```
 
 ## Architecture
 
 ```
-Phone (Arti client) --> .onion --> Tor --> localhost:8432 --> relay.py --> bitcoind data
+Phone (Arti client) --> .onion --> Tor --> localhost:8432 --> relay.py --> served copy
 ```
 
 The relay is the server-side equivalent of the phone's `ShareServer.kt`. Phones connect using their existing `ShareClient` over Tor, same as they would to another phone on LAN, but routed through onion services.
+
+## The data folder belongs to the relay
+
+The relay does not run `bitcoind` and does not validate anything itself. It
+serves the copy it last fetched from a phone, and phones check what they
+receive against the signed file list. Each fetch builds a new copy in a
+`gen-...` folder inside `bitcoin_datadir`, switches the `current` link to it
+once every file has passed, and removes the copy it replaces.
+
+So `bitcoin_datadir` must be a folder only the relay uses. Do not point it at
+the data directory of a running node. `fetch.py` refuses to start if a
+`bitcoind` holds the folder's lock.
 
 ## License
 
