@@ -183,6 +183,10 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     server_version = f"PocketNodeRelay/{__version__}"
 
+    # Socket timeout for every read and write. Without it a client that stops
+    # reading mid-download holds its thread and its transfer slot for ever.
+    timeout = 60
+
     def log_message(self, format, *args):
         logger.info(format % args)
 
@@ -302,7 +306,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 </div>
 
 <!-- QR Code: use qrcode-generator CDN (MIT, Kazuhiko Arase) -->
-<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" integrity="sha384-lQXOAyZwHXE55JFyrOMB7nY2Wv+m5ZWNtJcHrd1rceRQXAYNLak8ukN5TjBTcIwz" crossorigin="anonymous"></script>
 <script>
 function makeQR(canvasId, text, size) {
   var qr = qrcode(0, 'M');
@@ -437,10 +441,8 @@ setInterval(refreshStatus, 10000);
         bitcoin_dir = get_bitcoin_dir(cfg)
         max_concurrent = cfg.get("relay", {}).get("max_concurrent", 4)
 
-        if self.server.active_transfers >= max_concurrent:
-            self._send_text(503, f"Max concurrent transfers reached ({max_concurrent}). Try again later.")
-            return
-
+        # The file list is small and always answered. Downloads are what the
+        # limit is for, and they are counted where they start (_serve_file).
         with self.server.manifest_lock:
             manifest = build_manifest(bitcoin_dir, hashes=self.server.hashes)
         self._send_signed(200, manifest)
@@ -629,8 +631,18 @@ setInterval(refreshStatus, 10000);
             return
 
         file_size = file_path.stat().st_size
+        # A receiver pulls a few files at once, so the ceiling sits well above
+        # one honest client and well below what would exhaust threads
+        ceiling = self.server.relay_config.get("relay", {}).get("max_concurrent", 4) * 8
         with self.server._transfers_lock:
-            self.server.active_transfers += 1
+            if self.server.active_transfers >= ceiling:
+                busy = True
+            else:
+                busy = False
+                self.server.active_transfers += 1
+        if busy:
+            self._send_text(503, "Too many downloads in progress. Try again shortly.")
+            return
         try:
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
@@ -645,8 +657,8 @@ setInterval(refreshStatus, 10000);
                     if not chunk:
                         break
                     self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            logger.warning(f"Client disconnected during transfer: {normalized}")
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            logger.warning(f"Client disconnected or stalled during transfer: {normalized}")
         finally:
             with self.server._transfers_lock:
                 self.server.active_transfers -= 1

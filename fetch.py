@@ -144,6 +144,11 @@ MAX_INFO_BYTES = 64 * 1024
 MAX_SIGNED_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 1 << 30
 
+# Folders inside the data directory that hold a copy being built or retired.
+# The relay never lists or serves them.
+STAGE_DIR = ".incoming"
+OLD_DIR = ".old"
+
 
 def read_capped(resp, limit: int) -> bytes:
     """Read a whole body, refusing one longer than limit whatever length it declares."""
@@ -228,7 +233,7 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
     url = f"http://{host}:{port}/peer-limits"
     try:
         req = urllib.request.urlopen(url, timeout=5)
-        body = req.read()
+        body = read_capped(req, MAX_SIGNED_BYTES)
         if not share_auth.verify(key, body, req.headers.get(share_auth.MAC_HEADER)):
             print("  Ignoring unsigned peer limits")
             return
@@ -406,31 +411,21 @@ def main():
         print("The phone's file list is not valid. Nothing was changed.")
         sys.exit(1)
 
-    # Always wipe chainstate + blocks/index — these are consistency-critical
-    # and must come from the same snapshot
+    # Nothing live is touched until every file has arrived and passed its hash.
+    # The new copy is built in a staging folder beside the served one, so the
+    # relay keeps serving the old copy meanwhile and keeps it if this fetch fails.
     import shutil
-    for subdir in ("chainstate", "blocks/index"):
-        p = data_dir / subdir
-        if p.exists():
-            shutil.rmtree(p)
-            print(f"  Cleaned {p}")
-
-    # --clean also wipes blocks + indexes (the large stuff)
-    if args.clean and data_dir.exists():
-        for subdir in ("blocks", "indexes"):
-            p = data_dir / subdir
-            if p.exists():
-                shutil.rmtree(p)
-                print(f"  Cleaned {p}")
-
-    # Ensure data directory exists
     data_dir.mkdir(parents=True, exist_ok=True)
+    stage = data_dir / STAGE_DIR
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir()
 
     # Fetch peer limits
     fetch_peer_limits(args.host, args.port, data_dir, key)
 
-    # Build download list — incremental by default (skip unchanged files)
-    manifest_paths = set()
+    # Build the staged copy: unchanged files are hard-linked from the live copy
+    # (no download, no extra disk), everything else is downloaded
     download_list = []
     skip_bytes = 0
     skip_count = 0
@@ -440,42 +435,34 @@ def main():
         if not is_allowed_path(file_path):
             print(f"Refusing manifest entry outside the allowed directories: {file_path!r}")
             sys.exit(1)
-        dest = data_dir / file_path
-        if not inside(dest, data_dir):
-            print(f"Refusing path that resolves outside {data_dir}: {file_path!r}")
+        dest = stage / file_path
+        if not inside(dest, stage):
+            print(f"Refusing path that resolves outside {stage}: {file_path!r}")
             sys.exit(1)
-        manifest_paths.add(file_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
 
-        # Always re-download chainstate (consistency-critical, never skip)
+        live = data_dir / file_path
+        # Chainstate and block index always come fresh, as one matched set
         is_critical = file_path.startswith("chainstate/") or file_path.startswith("blocks/index/")
-        if (not is_critical and not args.full and dest.exists() and dest.stat().st_size == file_size
-                and share_auth.sha256_file(dest) == file_info["sha256"]):
-            # Also check lastModified if the manifest provides it
-            file_mtime = file_info.get("lastModified")
-            if file_mtime is not None:
-                local_mtime = int(dest.stat().st_mtime * 1000)  # ms
-                if abs(local_mtime - file_mtime) > 1000:  # >1s difference
-                    download_list.append((file_path, file_size, dest, file_mtime))
-                    continue
+        if (not is_critical and not args.full and live.is_file() and not live.is_symlink()
+                and live.stat().st_size == file_size
+                and share_auth.sha256_file(live) == file_info["sha256"]):
+            try:
+                os.link(live, dest)
+            except OSError:
+                shutil.copy2(live, dest)
             skip_bytes += file_size
             skip_count += 1
             continue
-        file_mtime = file_info.get("lastModified")
-        download_list.append((file_path, file_size, dest, file_mtime))
+        download_list.append((file_path, file_size, dest, file_info.get("lastModified")))
 
     if skip_count:
-        print(f"  Skipping {skip_count} unchanged files ({format_bytes(skip_bytes)})")
-
-    # Note: stale file cleanup runs AFTER successful download (see below)
+        print(f"  Reusing {skip_count} unchanged files ({format_bytes(skip_bytes)})")
 
     remaining = sum(s for _, s, _, _ in download_list)
     print(f"  Downloading {len(download_list)} files ({format_bytes(remaining)})")
     print(f"  Parallel: {args.parallel} connections")
     print()
-
-    if not download_list:
-        print("✅ Nothing to download — all files present.")
-        return
 
     # Announce session to sender for progress tracking
     start_session(args.host, args.port, len(download_list))
@@ -494,7 +481,10 @@ def main():
             futures[fut] = file_path
 
         for fut in as_completed(futures):
-            pass  # Results tracked by ProgressTracker
+            # A worker that died without recording a failure still counts as one
+            if fut.exception() is not None or fut.result() is not True:
+                if futures[fut] not in tracker.failed:
+                    tracker.failed.append(futures[fut])
 
     print()  # newline after progress line
 
@@ -507,27 +497,23 @@ def main():
     complete_session(args.host, args.port)
 
     if not tracker.failed:
-        # Clean up stale files only after successful download
-        # Only clean dirs that have files in the manifest (don't touch others)
-        manifest_dirs = set()
-        for p in manifest_paths:
-            parts = p.split("/")
-            if len(parts) > 1:
-                manifest_dirs.add(parts[0])  # e.g. "chainstate", "blocks", "indexes"
-        
-        stale_count = 0
-        for top_dir in manifest_dirs:
-            local_dir = data_dir / top_dir
-            if not local_dir.exists():
-                continue
-            for f in local_dir.rglob("*"):
-                if f.is_file():
-                    rel = str(f.relative_to(data_dir))
-                    if rel not in manifest_paths:
-                        f.unlink()
-                        stale_count += 1
-        if stale_count:
-            print(f"  Cleaned {stale_count} stale files")
+        # Every file is in place and verified: swap the staged copy in. Each top
+        # folder moves in one rename, and the old one is removed afterwards.
+        old = data_dir / OLD_DIR
+        if old.exists():
+            shutil.rmtree(old)
+        old.mkdir()
+        for name in sorted(p.name for p in stage.iterdir()):
+            live = data_dir / name
+            if live.exists():
+                os.rename(live, old / name)
+            os.rename(stage / name, live)
+        shutil.rmtree(old)
+        shutil.rmtree(stage)
+        print("  New copy is now the one being served")
+    else:
+        shutil.rmtree(stage, ignore_errors=True)
+        print("  The served copy was left as it was")
 
     print()
     print("=" * 50)
@@ -536,7 +522,7 @@ def main():
     if not tracker.failed:
         print(f"✅ Download complete!")
     else:
-        print(f"⚠️  {len(tracker.failed)} files failed (re-run with --resume to retry)")
+        print(f"⚠️  {len(tracker.failed)} files failed (run the fetch again to retry)")
         for f in tracker.failed[:20]:
             print(f"    - {f}")
         if len(tracker.failed) > 20:
