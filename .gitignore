@@ -1,8 +1,10 @@
 config.yaml
 peer_limits.json
+chain_height.json
 venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 .env
 relay_key.txt
 fetch_token.txt

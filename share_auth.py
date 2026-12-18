@@ -55,6 +55,19 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def write_json_atomic(path: Path, data) -> None:
+    """Replace a JSON file in one rename, so a reader never sees half of it."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def load_or_create_secret(path: Path, make) -> str:
     """Read a secret kept beside the relay, creating it (mode 600) on first use."""
     if path.exists():
@@ -80,9 +93,19 @@ class HashCache:
         self.path = path
         self.lock = threading.Lock()
         try:
-            self.entries = json.loads(path.read_text())
+            raw = json.loads(path.read_text())
         except Exception:
-            self.entries = {}
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        self.entries = {
+            rel: value for rel, value in raw.items()
+            if isinstance(rel, str)
+            and isinstance(value, list)
+            and len(value) == 4
+            and all(type(n) is int for n in value[:3])
+            and isinstance(value[3], str)
+        }
 
     def sha256(self, rel: str, file: Path) -> str:
         st = file.stat()
@@ -102,9 +125,7 @@ class HashCache:
         with self.lock:
             if keep is not None:
                 self.entries = {k: v for k, v in self.entries.items() if k in keep}
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.entries))
-            tmp.replace(self.path)
+            write_json_atomic(self.path, self.entries)
 
 
 # The served copy lives in a generation folder inside the data directory, and

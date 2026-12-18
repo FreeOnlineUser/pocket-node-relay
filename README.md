@@ -44,6 +44,10 @@ curl -X POST http://<relay-ip>:8432/fetch \
 The fetch checks the phone's signature before it removes anything, and every
 file's hash as it arrives.
 
+To check the phone's code and signed file list without touching the data
+folder, run `fetch.py` with `--dry-run`: it connects, verifies the signature and
+validates the list, prints the file count and total size, and exits.
+
 ## Requirements
 
 - Linux (Debian 12 recommended)
@@ -88,6 +92,29 @@ once every file has passed, and removes the copy it replaces.
 So `bitcoin_datadir` must be a folder only the relay uses. Do not point it at
 the data directory of a running node. `fetch.py` refuses to start if a
 `bitcoind` holds the folder's lock.
+
+State files (`relay_key.txt`, `fetch_token.txt`, `hash_cache.json`,
+`chain_height.json`, `peer_limits.json`) are kept beside the scripts; the
+systemd unit's `WorkingDirectory` is that directory.
+
+## Checking the config
+
+`relay.py --check-config -c config.yaml` validates every setting (port ranges,
+`relay.max_concurrent`, boolean switches, the data folder's existence) and
+exits 1 with one line naming the bad key, without starting the server. It is
+handy as an `ExecStartPre` or after editing `config.yaml`. `--version` prints
+the version.
+
+## Tests
+
+```bash
+pip install pytest
+python3 -m pytest -q
+```
+
+The suite uses only the stdlib and `pyyaml` beyond pytest; it starts local HTTP
+servers (a stub sharing phone and the relay itself) and leaves the repository's
+own state files untouched.
 
 ## License
 

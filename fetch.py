@@ -15,6 +15,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -28,6 +29,13 @@ from pathlib import Path
 import yaml
 
 import share_auth
+
+__version__ = "0.1.0"
+
+# chain_height.json and peer_limits.json live beside fetch.py/relay.py, the
+# same directory relay_key.txt and hash_cache.json use, whatever the caller's
+# working directory is.
+BASE_DIR = Path(__file__).resolve().parent
 
 # ---------------------------------------------------------------------------
 # Shared progress state for parallel downloads
@@ -113,12 +121,22 @@ class ProgressTracker:
               f"{active_str}        ", end="", flush=True)
 
 
-def load_config(path: str = "config.yaml") -> dict:
-    if not os.path.exists(path):
-        print(f"Config file not found: {path}")
+def load_config(path: str = "config.yaml"):
+    try:
+        with open(path) as f:
+            cfg = yaml.safe_load(f)
+    except OSError as e:
+        print(f"Config error: cannot read {path}: {e.strerror or e}")
         sys.exit(1)
-    with open(path) as f:
-        return yaml.safe_load(f)
+    except yaml.YAMLError as e:
+        detail = str(e).splitlines()[0] if str(e) else type(e).__name__
+        print(f"Config error: {path} is not valid YAML: {detail}")
+        sys.exit(1)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("bitcoin_datadir"), str) \
+            or not cfg["bitcoin_datadir"].strip():
+        print("Config error: bitcoin_datadir must be a non-empty path")
+        sys.exit(1)
+    return cfg
 
 
 def format_bytes(b: int) -> str:
@@ -152,17 +170,27 @@ FREE_RESERVE_BYTES = 2 << 30
 
 def manifest_problem(files) -> str | None:
     """Why a file list must be refused, or None. Checked before anything is created."""
-    if not isinstance(files, list) or len(files) > MAX_FILES:
+    if not isinstance(files, list):
+        return "file list is not a list"
+    if len(files) > MAX_FILES:
         return "too many files"
     seen = set()
     total = 0
     for f in files:
+        if not isinstance(f, dict):
+            return "file entry is not an object"
         path, size = f.get("path"), f.get("size")
         if not isinstance(path, str) or not is_allowed_path(path):
             return f"unexpected path {path!r}"
         # bool is an int in Python, so the type is checked exactly
         if type(size) is not int or not 0 <= size <= MAX_FILE_BYTES:
             return f"bad size for {path!r}"
+        modified = f.get("lastModified")
+        if modified is not None and (
+            isinstance(modified, bool) or not isinstance(modified, (int, float))
+            or not math.isfinite(modified) or modified < 0
+        ):
+            return f"bad lastModified for {path!r}"
         key = path.replace("\\", "/")
         if key in seen:
             return f"{path!r} is listed twice"
@@ -178,6 +206,40 @@ def manifest_problem(files) -> str | None:
     return None
 
 
+def manifest_shape_problem(manifest) -> str | None:
+    """Validate the envelope of a signed /manifest reply before reading it."""
+    if not isinstance(manifest, dict):
+        return "manifest is not an object"
+    files = manifest.get("files")
+    if not isinstance(files, list):
+        return "manifest has no file list"
+    total = manifest.get("totalSize")
+    if type(total) is not int or total < 0:
+        return "manifest has no valid totalSize"
+    for entry in files:
+        if not isinstance(entry, dict):
+            return "manifest entry is not an object"
+        if not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
+            return f"manifest entry without a hash: {entry.get('path')!r}"
+    return None
+
+
+def info_problem(info) -> str | None:
+    """Validate the /info reply the fetch prints before asking for files."""
+    if not isinstance(info, dict):
+        return "/info reply is not an object"
+    if not isinstance(info.get("version"), str):
+        return "missing or invalid version"
+    if type(info.get("chainHeight")) is not int or info["chainHeight"] < 0:
+        return "missing or invalid chainHeight"
+    for key in ("activeTransfers", "maxConcurrent"):
+        if type(info.get(key)) is not int or info[key] < 0:
+            return f"missing or invalid {key}"
+    if "hasFilters" in info and type(info["hasFilters"]) is not bool:
+        return "invalid hasFilters"
+    return None
+
+
 def read_capped(resp, limit: int) -> bytes:
     """Read a whole body, refusing one longer than limit whatever length it declares."""
     body = resp.read(limit + 1)
@@ -190,10 +252,15 @@ def get_info(host: str, port: int) -> dict:
     url = f"http://{host}:{port}/info"
     try:
         req = urllib.request.urlopen(url, timeout=5)
-        return json.loads(read_capped(req, MAX_INFO_BYTES))
+        info = json.loads(read_capped(req, MAX_INFO_BYTES))
     except Exception as e:
         print(f"Failed to connect to {host}:{port}: {e}")
         sys.exit(1)
+    problem = info_problem(info)
+    if problem:
+        print(f"The phone's /info reply is not usable ({problem}).")
+        sys.exit(1)
+    return info
 
 
 def read_signed(resp, key: str) -> bytes:
@@ -219,10 +286,10 @@ def get_manifest(host: str, port: int, key: str) -> dict:
         # The phone hashes every file before it answers, which takes minutes
         req = urllib.request.urlopen(url, timeout=31 * 60)
         manifest = json.loads(read_signed(req, key))
-        for entry in manifest["files"]:
-            if not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
-                print(f"Manifest entry without a hash: {entry.get('path')!r}")
-                sys.exit(1)
+        problem = manifest_shape_problem(manifest)
+        if problem:
+            print(f"The phone's file list is not valid ({problem}).")
+            sys.exit(1)
         return manifest
     except urllib.error.HTTPError as e:
         if e.code == 503:
@@ -249,7 +316,9 @@ def public_peer_limits(limits: dict) -> dict:
     for key, value in limits.items():
         if not _NODE_ID.match(key):
             continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if not math.isfinite(value) or value <= 0:
             continue
         if limits.get(f"{key}_ceiling") is True:
             continue
@@ -268,11 +337,13 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
             return
         limits = public_peer_limits(json.loads(body))
         if limits:
-            limits_file = Path("peer_limits.json")
+            limits_file = BASE_DIR / "peer_limits.json"
             existing = {}
             if limits_file.exists():
                 try:
-                    existing = json.loads(limits_file.read_text())
+                    loaded = json.loads(limits_file.read_text())
+                    if isinstance(loaded, dict):
+                        existing = loaded
                 except Exception:
                     pass
             merged = 0
@@ -288,7 +359,7 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
                     if old is None or (isinstance(old, (int, float)) and value > old):
                         existing[key] = value
                         merged += 1
-            limits_file.write_text(json.dumps(public_peer_limits(existing), indent=2))
+            share_auth.write_json_atomic(limits_file, public_peer_limits(existing))
             if merged:
                 print(f"  Merged {merged} peer channel limits")
     except Exception:
@@ -373,10 +444,15 @@ def download_one(host: str, port: int, file_path: str, dest: Path,
         if digest.hexdigest() != sha256:
             raise ValueError(f"hash mismatch on {file_path}")
 
-        # Set local mtime to match source (for future incremental checks)
+        # Set local mtime to match source (for future incremental checks).
+        # The timestamp comes from the phone: if the OS refuses it, keep the
+        # verified file instead of failing a download that already matched.
         if file_mtime is not None:
-            mtime_sec = file_mtime / 1000.0
-            os.utime(part, (mtime_sec, mtime_sec))
+            try:
+                mtime_sec = file_mtime / 1000.0
+                os.utime(part, (mtime_sec, mtime_sec))
+            except (OSError, OverflowError, ValueError, TypeError):
+                pass
         os.rename(part, dest)
 
         tracker.finish_file(thread_id, file_size)
@@ -398,6 +474,9 @@ def bitcoind_holds(data_dir: Path) -> bool:
     """True when a running bitcoind has this folder as its data directory.
 
     Bitcoin Core keeps a write lock on <datadir>/.lock for as long as it runs.
+    That lock is flock(2), not a POSIX record lock, so the probe must use
+    fcntl.flock too: trying fcntl.lockf on the same file succeeds even while a
+    node holds it, and the guard would let a fetch wipe a live datadir.
     The relay's folder is a served copy, not a node's data directory: a fetch
     replaces chainstate and blocks, which must never happen under a live node.
     """
@@ -409,8 +488,8 @@ def bitcoind_holds(data_dir: Path) -> bool:
     except OSError:
         return True
     try:
-        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.lockf(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     except OSError:
         return True
@@ -418,15 +497,38 @@ def bitcoind_holds(data_dir: Path) -> bool:
         os.close(fd)
 
 
+def _port_value(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"port must be an integer 1-65535, got {value!r}")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 1-65535, got {port}")
+    return port
+
+
+def _parallel_value(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"parallel downloads must be an integer >= 1, got {value!r}")
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"parallel downloads must be >= 1, got {n}")
+    return n
+
+
 def main():
     parser = argparse.ArgumentParser(description="Fetch chainstate from a phone's ShareServer")
     parser.add_argument("host", help="Phone IP address or hostname")
-    parser.add_argument("--port", type=int, default=8432, help="ShareServer port (default: 8432)")
+    parser.add_argument("--port", type=_port_value, default=8432, help="ShareServer port (default: 8432)")
+    parser.add_argument("--version", action="version", version=f"Pocket Node Relay fetch {__version__}")
     parser.add_argument("--no-filters", action="store_true", help="Skip block filter download")
     parser.add_argument("-c", "--config", default="config.yaml", help="Config file path")
     parser.add_argument("--clean", action="store_true", help="Delete existing data before downloading")
     parser.add_argument("--full", action="store_true", help="Re-download all files (default: incremental, skip unchanged)")
-    parser.add_argument("--parallel", "-j", type=int, default=4, help="Parallel downloads (default: 4)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Check the phone, key and signed file list, then exit without writing anything")
+    parser.add_argument("--parallel", "-j", type=_parallel_value, default=4, help="Parallel downloads (default: 4)")
     parser.add_argument("--key", required=True, help="The code shown under the sharing phone's QR")
     args = parser.parse_args()
 
@@ -472,6 +574,11 @@ def main():
         print(f"The phone's file list is not valid ({problem}). Nothing was changed.")
         sys.exit(1)
     total_size = sum(f["size"] for f in files)
+
+    if args.dry_run:
+        print(f"  Dry run: the phone's signed file list is valid; would fetch "
+              f"{len(files)} files ({format_bytes(total_size)}). Nothing was changed.")
+        return
 
     # Nothing live is touched until every file has arrived and passed its hash.
     # The new copy is built in its own generation folder beside the served one
@@ -609,11 +716,11 @@ def main():
 
         # Height and freshness describe the copy now served, so they are only
         # written once it is
-        Path("chain_height.json").write_text(json.dumps({
+        share_auth.write_json_atomic(BASE_DIR / "chain_height.json", {
             "chainHeight": info.get("chainHeight", 0),
             "version": info.get("version", "unknown"),
             "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }, indent=2))
+        })
     else:
         shutil.rmtree(stage, ignore_errors=True)
         print("  The served copy was left as it was")

@@ -8,6 +8,7 @@ any client-side changes.
 """
 
 import argparse
+import codecs
 import ipaddress
 import json
 import logging
@@ -18,6 +19,7 @@ import hmac
 import secrets
 import signal
 import socket
+import subprocess
 import sys
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -33,16 +35,94 @@ __version__ = "0.1.0"
 
 logger = logging.getLogger("relay")
 
+# State shared with fetch.py lives beside the programs (relay_key.txt,
+# hash_cache.json, chain_height.json, peer_limits.json); systemd starts both
+# from this directory, but a manual run from elsewhere must not split them.
+BASE_DIR = Path(__file__).resolve().parent
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
 
+class ConfigError(ValueError):
+    """The config file cannot be used as written."""
+
+
+LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _mapping(value, name: str) -> dict:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{name} must be a mapping of keys to values")
+    return value
+
+
+def _port(value, name: str) -> None:
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ConfigError(f"{name} must be an integer between 1 and 65535")
+
+
+def validate_config(cfg) -> dict:
+    """Check every setting the relay reads, naming the key and the reason."""
+    cfg = _mapping(cfg, "config")
+    for section in ("server", "relay", "tor"):
+        if cfg.get(section) is None:
+            cfg[section] = {}
+
+    datadir = cfg.get("bitcoin_datadir")
+    if not isinstance(datadir, str) or not datadir.strip():
+        raise ConfigError("bitcoin_datadir must be a non-empty path")
+
+    server = _mapping(cfg["server"], "server")
+    host = server.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host.strip():
+        raise ConfigError("server.host must be a non-empty string")
+    _port(server.get("port", 8432), "server.port")
+
+    relay_cfg = _mapping(cfg["relay"], "relay")
+    max_concurrent = relay_cfg.get("max_concurrent", 4)
+    if type(max_concurrent) is not int or max_concurrent < 1:
+        raise ConfigError("relay.max_concurrent must be an integer >= 1")
+    if "version" in relay_cfg and not isinstance(relay_cfg["version"], str):
+        raise ConfigError("relay.version must be a string")
+
+    tor = _mapping(cfg["tor"], "tor")
+    if "enabled" in tor and type(tor["enabled"]) is not bool:
+        raise ConfigError("tor.enabled must be true or false")
+    if "hidden_service_port" in tor:
+        _port(tor["hidden_service_port"], "tor.hidden_service_port")
+    if "hidden_service_dir" in tor:
+        hs_dir = tor["hidden_service_dir"]
+        if not isinstance(hs_dir, str) or not hs_dir.strip():
+            raise ConfigError("tor.hidden_service_dir must be a non-empty path")
+
+    level = cfg.get("log_level", "INFO")
+    if not isinstance(level, str) or level.upper() not in LOG_LEVELS:
+        raise ConfigError("log_level must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
+
+    return cfg
+
+
 def load_config(path: str = "config.yaml") -> dict:
-    if not os.path.exists(path):
-        logger.error(f"Config file not found: {path}")
-        sys.exit(1)
-    with open(path) as f:
-        return yaml.safe_load(f)
+    try:
+        with open(path) as f:
+            cfg = yaml.safe_load(f)
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror or e}") from e
+    except yaml.YAMLError as e:
+        detail = str(e).splitlines()[0] if str(e) else type(e).__name__
+        raise ConfigError(f"{path} is not valid YAML: {detail}") from e
+    return validate_config(cfg)
+
+
+def _port_arg(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"port must be an integer 1-65535, got {value!r}")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 1-65535, got {port}")
+    return port
 
 # ---------------------------------------------------------------------------
 # Bitcoind helpers
@@ -53,10 +133,79 @@ def get_bitcoin_dir(cfg: dict) -> Path:
     return share_auth.live_dir(Path(cfg["bitcoin_datadir"]).expanduser())
 
 
+def _interface_ipv4(name: str) -> str | None:
+    """IPv4 address of one local interface, asked of the kernel directly."""
+    import fcntl
+    import struct
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        request = struct.pack("256s", name.encode()[:15])
+        reply = fcntl.ioctl(sock.fileno(), 0x8915, request)  # SIOCGIFADDR
+        return socket.inet_ntoa(reply[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def pick_lan_ip(addresses) -> str | None:
+    """The address a phone on the same LAN can reach, from candidates found locally."""
+    usable = []
+    for value in addresses:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+            continue
+        usable.append(addr)
+    for addr in usable:
+        if addr.is_private:
+            return str(addr)
+    return str(usable[0]) if usable else None
+
+
+def _default_route_interface() -> str | None:
+    try:
+        lines = Path("/proc/net/route").read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "00000000":
+            return fields[0]
+    return None
+
+
+def detect_lan_ip() -> str | None:
+    """LAN IPv4 without opening a route to any outside address.
+
+    The dashboard asks for this on every status poll, including from Tor
+    visitors whose reply omits it. The old socket to 8.8.8.8 only read the
+    local route table (UDP connect sends nothing) but fails on a host with no
+    default route and looks like a call to Google in a Tor-only relay.
+    """
+    iface = _default_route_interface()
+    if iface:
+        ip = _interface_ipv4(iface)
+        if ip and pick_lan_ip([ip]):
+            return ip
+    try:
+        names = [name for _, name in socket.if_nameindex()]
+    except OSError:
+        names = []
+    found = []
+    for name in names:
+        ip = _interface_ipv4(name)
+        if ip:
+            found.append(ip)
+    return pick_lan_ip(found)
+
+
 def get_chain_height(bitcoin_dir: Path) -> int:
     """Read chain height from saved fetch data or debug.log."""
     # First try chain_height.json (saved by fetch.py)
-    height_file = Path("chain_height.json")
+    height_file = BASE_DIR / "chain_height.json"
     if height_file.exists():
         try:
             data = json.loads(height_file.read_text())
@@ -98,6 +247,104 @@ def has_block_filters(bitcoin_dir: Path) -> bool:
 # ---------------------------------------------------------------------------
 
 ALLOWED_PREFIXES = ("chainstate/", "blocks/", "indexes/")
+
+MAX_FETCH_BODY = 64 * 1024
+
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_PROGRESS_LINE = re.compile(r"^\s*(\d{1,3})%\s+.*\[\d+/\d+\]")
+
+
+def normalize_host(value) -> str | None:
+    """An IPv4 address or DNS hostname the fetch can be pointed at."""
+    if not isinstance(value, str):
+        return None
+    host = value.strip()
+    if not host or len(host) > 253:
+        return None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        return host if isinstance(addr, ipaddress.IPv4Address) else None
+    labels = host.split(".")
+    if not all(_HOST_LABEL.fullmatch(label) for label in labels):
+        return None
+    if all(label.isdigit() for label in labels):
+        return None  # 999.1.1.1 is not a name a phone can be reached at
+    return host
+
+
+def parse_fetch_request(data) -> tuple[dict | None, str | None]:
+    """Validate the body of POST /fetch. Returns (params, error)."""
+    if not isinstance(data, dict):
+        return None, "JSON body must be an object"
+    key = share_auth.normalize_code(data.get("key"))
+    if not key:
+        return None, "Missing or malformed 'key': the code shown on the sharing phone"
+    host = normalize_host(data.get("host"))
+    if host is None:
+        return None, "Missing or malformed 'host': an IPv4 address or hostname on the local network"
+    port = data.get("port", 8432)
+    if type(port) is not int or not 1 <= port <= 65535:
+        return None, "'port' must be an integer between 1 and 65535"
+    no_filters = data.get("noFilters", False)
+    if type(no_filters) is not bool:
+        return None, "'noFilters' must be true or false"
+    return {"key": key, "host": host, "port": port, "no_filters": no_filters}, None
+
+
+def read_request_body(headers, rfile) -> tuple[bytes | None, int, str | None]:
+    """Read a bounded request body. Returns (body, http_status, error)."""
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return b"", 200, None
+    value = raw.strip()
+    if not re.fullmatch(r"[0-9]+", value):
+        return None, 400, "Content-Length must be a non-negative integer"
+    length = int(value)
+    if length > MAX_FETCH_BODY:
+        return None, 413, f"Request body is larger than {MAX_FETCH_BODY} bytes"
+    body = rfile.read(length)
+    if len(body) != length:
+        return None, 400, "Request body is shorter than Content-Length"
+    return body, 200, None
+
+
+def build_fetch_command(*, host: str, port: int, key: str, no_filters: bool,
+                        config_path) -> list[str]:
+    """The fetch.py invocation for one /fetch request.
+
+    fetch.py runs with the relay's directory as cwd, so the config it is
+    handed must be the path the relay itself loaded, not a bare config.yaml.
+    """
+    script = Path(__file__).resolve().with_name("fetch.py")
+    if config_path is None:
+        cfg_arg = "config.yaml"
+    else:
+        cfg_arg = str(Path(config_path).expanduser().resolve())
+    cmd = [
+        sys.executable, "-u", str(script), host,
+        "--port", str(port),
+        "-c", cfg_arg,
+        "--clean", "-j", "4",
+        "--key", key,
+    ]
+    if no_filters:
+        cmd.append("--no-filters")
+    return cmd
+
+
+def parse_progress_line(line: str) -> tuple[int, str] | None:
+    """Parse fetch.py's carriage-return progress line, e.g. ' 42% 3.2 GB/... [12/80]'."""
+    text = line.strip()
+    match = _PROGRESS_LINE.match(text)
+    if not match:
+        return None
+    pct = int(match.group(1))
+    if not 0 <= pct <= 100:
+        return None
+    return pct, text[:120]
 
 
 def build_manifest(bitcoin_dir: Path, include_filters: bool = True, hashes=None) -> dict:
@@ -493,18 +740,11 @@ setInterval(refreshStatus, 10000);
         bitcoin_dir = get_bitcoin_dir(cfg)
         manifest = build_manifest(bitcoin_dir)
 
-        # Get LAN IP
-        import socket
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            lan_ip = s.getsockname()[0]
-            s.close()
-        except Exception:
-            lan_ip = "unknown"
+        # Get LAN IP (only for local callers; Tor visitors do not see it)
+        lan_ip = (detect_lan_ip() or "unknown") if self._from_lan() else ""
 
         # Last fetched time
-        height_file = Path("chain_height.json")
+        height_file = BASE_DIR / "chain_height.json"
         last_fetched = None
         if height_file.exists():
             try:
@@ -513,16 +753,17 @@ setInterval(refreshStatus, 10000);
             except Exception:
                 pass
 
+        fs = self.server.fetch_status or {}
         status = {
             "fileCount": manifest["fileCount"],
             "totalSize": manifest["totalSize"],
-            "lanAddress": lan_ip if self._from_lan() else "",
+            "lanAddress": lan_ip,
             "onionAddress": self.server.onion_address,
             "lastFetched": last_fetched,
-            "fetchState": self.server.fetch_status.get("state", "idle") if self.server.fetch_status else "idle",
-            "fetchProgress": self.server.fetch_status.get("progress", "") if self.server.fetch_status else "",
-            "fetchPercent": self.server.fetch_status.get("percent", 0) if self.server.fetch_status else 0,
-            "fetchError": self.server.fetch_status.get("error", "") if self.server.fetch_status else "",
+            "fetchState": fs.get("state", "idle"),
+            "fetchProgress": fs.get("progress", ""),
+            "fetchPercent": fs.get("percent", 0),
+            "fetchError": fs.get("error", ""),
         }
         self._send_json(200, status)
 
@@ -549,72 +790,63 @@ setInterval(refreshStatus, 10000);
         if not token or not hmac.compare_digest(token, self.server.fetch_token):
             self._send_json(401, {"error": "Fetch token missing or wrong (see fetch_token.txt on the relay)"})
             return
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length).decode() if content_length > 0 else "{}"
+
+        raw_body, status, problem = read_request_body(self.headers, self.rfile)
+        if problem:
+            self._send_json(status, {"error": problem})
+            return
         try:
-            data = json.loads(body)
-        except Exception:
+            data = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(400, {"error": "Invalid JSON"})
             return
 
-        key = share_auth.normalize_code(data.get("key"))
-        if not key:
-            self._send_json(400, {"error": "Missing or malformed 'key': the code shown on the sharing phone"})
+        params, problem = parse_fetch_request(data)
+        if problem:
+            self._send_json(400, {"error": problem})
             return
 
-        host = data.get("host", "").strip()
-        if not host:
-            self._send_json(400, {"error": "Missing 'host' field"})
-            return
-
-        if self.server.fetch_status and self.server.fetch_status.get("state") == "running":
+        with self.server.fetch_lock:
+            already = bool(self.server.fetch_status and self.server.fetch_status.get("state") == "running")
+            if not already:
+                self.server.fetch_status = {"state": "running", "progress": "Connecting...", "percent": 0}
+        if already:
             self._send_json(409, {"error": "Fetch already in progress"})
             return
 
-        port = data.get("port", 8432)
-        no_filters = data.get("noFilters", False)
-
-        # Start fetch in background thread
-        self.server.fetch_status = {"state": "running", "progress": "Connecting...", "percent": 0}
+        cmd = build_fetch_command(
+            host=params["host"], port=params["port"], key=params["key"],
+            no_filters=params["no_filters"],
+            config_path=getattr(self.server, "config_path", None),
+        )
 
         def run_fetch():
             try:
-                import subprocess
-                cfg = self.server.relay_config
-                cmd = [
-                    sys.executable, "fetch.py", host,
-                    "--port", str(port),
-                    "-c", "config.yaml",
-                    "--clean", "-j", "4",
-                    "--key", key,
-                ]
-                if no_filters:
-                    cmd.append("--no-filters")
-
                 proc = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    cwd=str(Path(__file__).parent), text=True
+                    cwd=str(Path(__file__).resolve().parent),
                 )
-
-                for line in proc.stdout:
-                    line = line.strip()
-                    if "%" in line and "GB" in line:
-                        # Parse progress line
-                        try:
-                            pct = int(line.split("%")[0].strip())
-                            self.server.fetch_status = {
-                                "state": "running",
-                                "progress": line[:80],
-                                "percent": pct,
-                            }
-                        except Exception:
-                            self.server.fetch_status["progress"] = line[:80]
-
+                decoder = codecs.getincrementaldecoder("utf-8")("replace")
+                buf = ""
+                try:
+                    while True:
+                        chunk = os.read(proc.stdout.fileno(), 4096)
+                        if not chunk:
+                            break
+                        buf += decoder.decode(chunk)
+                        pieces = re.split(r"[\r\n]+", buf)
+                        buf = pieces.pop()
+                        for line in pieces:
+                            self._record_fetch_output(line)
+                    for line in re.split(r"[\r\n]+", buf):
+                        self._record_fetch_output(line)
+                finally:
+                    proc.stdout.close()
                 proc.wait()
                 if proc.returncode == 0:
                     self.server.fetch_status = {"state": "done", "progress": "Complete", "percent": 100}
                 else:
-                    self.server.fetch_status = {"state": "error", "error": "Fetch failed", "percent": 0}
+                    self.server.fetch_status = {"state": "error", "error": f"Fetch failed (exit {proc.returncode})", "percent": 0}
             except Exception as e:
                 self.server.fetch_status = {"state": "error", "error": str(e), "percent": 0}
 
@@ -622,9 +854,18 @@ setInterval(refreshStatus, 10000);
         t.start()
         self._send_json(200, {"status": "started"})
 
+    def _record_fetch_output(self, line: str):
+        parsed = parse_progress_line(line)
+        if parsed is None:
+            return
+        pct, text = parsed
+        with self.server.fetch_lock:
+            if self.server.fetch_status and self.server.fetch_status.get("state") == "running":
+                self.server.fetch_status = {"state": "running", "progress": text, "percent": pct}
+
     def _serve_peer_limits(self):
         """Serve cached peer channel minimums (relay learns from connected phones)."""
-        limits_file = Path("peer_limits.json")
+        limits_file = BASE_DIR / "peer_limits.json"
         if limits_file.exists():
             try:
                 data = json.loads(limits_file.read_text())
@@ -752,16 +993,19 @@ class RelayHTTPServer(ThreadingMixIn, HTTPServer):
             with self._conn_lock:
                 self._open_connections -= 1
 
-    def __init__(self, *args, relay_config=None, **kwargs):
+    def __init__(self, *args, relay_config=None, config_path=None, state_dir=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.relay_config = relay_config or {}
+        self.config_path = config_path
         self.active_transfers = 0
         self._transfers_lock = threading.Lock()
         self._open_connections = 0
         self._conn_lock = threading.Lock()
+        self.fetch_lock = threading.Lock()
         self.onion_address = None
         self.fetch_status = None
-        here = Path(__file__).parent
+        self.state_dir = Path(state_dir) if state_dir is not None else BASE_DIR
+        here = self.state_dir
         # Phones need this code (it's in the startup QR) to accept the relay's files
         self.share_code = share_auth.load_or_create_secret(here / "relay_key.txt", share_auth.new_code)
         self.fetch_token = share_auth.load_or_create_secret(here / "fetch_token.txt", lambda: secrets.token_hex(16))
@@ -777,10 +1021,25 @@ def main():
     parser = argparse.ArgumentParser(description="Pocket Node Relay Server")
     parser.add_argument("-c", "--config", default="config.yaml", help="Config file path")
     parser.add_argument("--host", default=None, help="Override bind host")
-    parser.add_argument("--port", type=int, default=None, help="Override bind port")
+    parser.add_argument("--port", type=_port_arg, default=None, help="Override bind port")
+    parser.add_argument("--version", action="version", version=f"Pocket Node Relay {__version__}")
+    parser.add_argument("--check-config", action="store_true", help="Validate the config and exit")
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    config_path = Path(args.config).expanduser()
+    try:
+        cfg = load_config(str(config_path))
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.check_config:
+        datadir = get_bitcoin_dir(cfg)
+        if not datadir.exists():
+            print(f"Config error: bitcoin_datadir does not exist: {datadir}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Config OK: {config_path} (serving {datadir})")
+        sys.exit(0)
 
     # Logging
     log_level = cfg.get("log_level", "INFO").upper()
@@ -802,8 +1061,8 @@ def main():
         logger.warning("The relay will start but has nothing to serve until a copy is fetched from a phone (POST /fetch).")
 
     # Server config
-    host = args.host or cfg.get("server", {}).get("host", "127.0.0.1")
-    port = args.port or cfg.get("server", {}).get("port", 8432)
+    host = args.host if args.host is not None else cfg["server"].get("host", "127.0.0.1")
+    port = args.port if args.port is not None else cfg["server"].get("port", 8432)
 
     # Show startup info
     height = get_chain_height(bitcoin_dir)
@@ -836,7 +1095,10 @@ def main():
                 logger.info("Tor hidden service active (onion not readable here; runs via system Tor regardless).")
 
     # Start server
-    server = RelayHTTPServer((host, port), RelayHandler, relay_config=cfg)
+    server = RelayHTTPServer(
+        (host, port), RelayHandler, relay_config=cfg,
+        config_path=config_path.resolve(), state_dir=BASE_DIR,
+    )
 
     # Hash everything once in the background so the first phone doesn't wait
     def warm_hashes():
