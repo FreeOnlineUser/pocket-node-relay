@@ -317,3 +317,178 @@ def test_get_chain_height_falls_back_to_debug_log(tmp_path, monkeypatch):
     data.mkdir()
     (data / "debug.log").write_text("noise\nUpdateTip: new best=00 height=800123 version=0x200000\n")
     assert relay.get_chain_height(data) == 800123
+
+
+# --- HTTP endpoints against a live test server ------------------------------
+
+import http.client
+import threading
+import urllib.error
+import urllib.request
+from types import SimpleNamespace
+
+import share_auth
+
+
+def _http(url, method="GET", headers=None, body=None):
+    req = urllib.request.Request(url, method=method, headers=headers or {}, data=body)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, dict(resp.headers), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers), e.read()
+
+
+@pytest.fixture
+def relay_server(tmp_path, monkeypatch):
+    data_dir = tmp_path / "bitcoin"
+    (data_dir / "chainstate").mkdir(parents=True)
+    (data_dir / "blocks" / "index").mkdir(parents=True)
+    (data_dir / "chainstate" / "CURRENT").write_bytes(b"MANIFEST-000001\n")
+    (data_dir / "chainstate" / "MANIFEST-000001").write_bytes(b"manifest bytes")
+    (data_dir / "chainstate" / "000001.ldb").write_bytes(b"ldb bytes")
+    (data_dir / "blocks" / "index" / "CURRENT").write_bytes(b"MANIFEST-000002\n")
+    (data_dir / "blocks" / "blk00000.dat").write_bytes(b"block bytes")
+    (data_dir / "fee_estimates.dat").write_bytes(b"fees")
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "chain_height.json").write_text(json.dumps(
+        {"chainHeight": 812345, "version": "0.1.0", "fetchedAt": "2026-12-18T10:00:00"}
+    ))
+    (state_dir / "peer_limits.json").write_text(json.dumps({
+        "02" + "a" * 64: 100,
+        "02" + "a" * 64 + "_floor": True,
+        "03" + "b" * 64: 500,
+        "03" + "b" * 64 + "_ceiling": True,
+    }))
+    monkeypatch.setattr(relay, "BASE_DIR", state_dir)
+
+    cfg = {
+        "bitcoin_datadir": str(data_dir),
+        "server": {"host": "127.0.0.1", "port": 0},
+        "relay": {"version": "9.9", "max_concurrent": 4},
+        "tor": {"enabled": False},
+        "log_level": "INFO",
+    }
+    server = relay.RelayHTTPServer(
+        ("127.0.0.1", 0), relay.RelayHandler, relay_config=cfg,
+        config_path=tmp_path / "config.yaml", state_dir=state_dir,
+    )
+    server.onion_address = "relayexample.onion"
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    thread.start()
+    ns = SimpleNamespace(
+        server=server, data_dir=data_dir, state_dir=state_dir,
+        base=f"http://127.0.0.1:{server.server_address[1]}",
+    )
+    try:
+        yield ns
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def test_root_and_info_endpoints(relay_server):
+    status, headers, body = _http(relay_server.base + "/")
+    assert status == 200
+    assert b"Pocket Node Relay" in body
+    assert headers.get("Content-Type") == "text/html"
+
+    status, _, body = _http(relay_server.base + "/info")
+    assert status == 200
+    info = json.loads(body)
+    assert info == {
+        "version": "9.9",
+        "chainHeight": 812345,
+        "hasFilters": False,
+        "maxConcurrent": 4,
+        "activeTransfers": 0,
+    }
+
+
+def test_manifest_is_signed_and_every_entry_has_its_sha256(relay_server):
+    status, headers, body = _http(relay_server.base + "/manifest")
+    assert status == 200
+    sig = headers.get(share_auth.MAC_HEADER)
+    assert sig == share_auth.mac(relay_server.server.share_code, body)
+
+    manifest = json.loads(body)
+    by_path = {e["path"]: e for e in manifest["files"]}
+    assert set(by_path) == {
+        "chainstate/CURRENT", "chainstate/MANIFEST-000001", "chainstate/000001.ldb",
+        "blocks/index/CURRENT", "blocks/blk00000.dat", "fee_estimates.dat",
+    }
+    assert manifest["totalSize"] == sum(e["size"] for e in manifest["files"])
+    for entry in manifest["files"]:
+        assert (relay_server.data_dir / entry["path"]).stat().st_size == entry["size"]
+        assert entry["sha256"] == share_auth.sha256_file(relay_server.data_dir / entry["path"])
+
+
+def test_file_endpoint_serves_allowed_files_and_refuses_traversal(relay_server):
+    status, _, body = _http(relay_server.base + "/file/chainstate/CURRENT")
+    assert (status, body) == (200, b"MANIFEST-000001\n")
+
+    status, _, body = _http(relay_server.base + "/file/fee_estimates.dat")
+    assert (status, body) == (200, b"fees")
+
+    for path in ("/file/other.txt", "/file/chainstate/../secret", "/file/../secret",
+                 "/file/chainstate/..%2f..%2fsecret", "/file/chainstate/"):
+        status, _, body = _http(relay_server.base + path)
+        assert status in (403, 404), (path, status, body)
+
+    # A symlink inside the served directory must not escape it.
+    outside = relay_server.data_dir.parent / "secret.txt"
+    outside.write_text("top secret")
+    (relay_server.data_dir / "chainstate" / "escape").symlink_to(outside)
+    status, _, body = _http(relay_server.base + "/file/chainstate/escape")
+    assert status == 403 and b"top secret" not in body
+
+
+def test_peer_limits_are_signed_and_filtered(relay_server):
+    status, headers, body = _http(relay_server.base + "/peer-limits")
+    assert status == 200
+    assert headers.get(share_auth.MAC_HEADER) == share_auth.mac(relay_server.server.share_code, body)
+    assert json.loads(body) == {"02" + "a" * 64: 100, "02" + "a" * 64 + "_floor": True}
+
+
+def test_status_omits_lan_for_loopback_and_reports_fetch_state(relay_server):
+    relay_server.server.fetch_status = {"state": "running", "progress": "42%", "percent": 42}
+    status, _, body = _http(relay_server.base + "/status")
+    assert status == 200
+    data = json.loads(body)
+    assert data["lanAddress"] == ""
+    assert data["onionAddress"] == "relayexample.onion"
+    assert data["lastFetched"] == "2026-12-18T10:00:00"
+    assert data["fileCount"] == 6
+    assert data["fetchState"] == "running" and data["fetchPercent"] == 42
+    assert data["fetchProgress"] == "42%"
+
+
+def test_unknown_route_and_fetch_from_loopback_refused(relay_server):
+    status, _, body = _http(relay_server.base + "/nope")
+    assert status == 404 and b"Not found" in body
+
+    status, _, body = _http(
+        relay_server.base + "/fetch", method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer whatever"},
+        body=b"{}",
+    )
+    assert status == 403
+    assert "local network" in json.loads(body)["error"]
+
+
+def test_record_fetch_output_updates_running_status_only():
+    handler = SimpleNamespace(
+        server=SimpleNamespace(fetch_status={"state": "running", "progress": "Connecting...", "percent": 0},
+                               fetch_lock=threading.Lock())
+    )
+    relay.RelayHandler._record_fetch_output(handler, " 42%  3.2 GB/26.0 GB  5.1 MB/s  [12/300]  blk.dat 7%")
+    assert handler.server.fetch_status["percent"] == 42
+    assert handler.server.fetch_status["state"] == "running"
+    assert "42%" in handler.server.fetch_status["progress"]
+
+    handler.server.fetch_status = {"state": "done", "progress": "Complete", "percent": 100}
+    relay.RelayHandler._record_fetch_output(handler, " 90%  1 GB/2 GB  [1/2]  x")
+    assert handler.server.fetch_status == {"state": "done", "progress": "Complete", "percent": 100}

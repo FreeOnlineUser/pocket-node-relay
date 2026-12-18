@@ -89,6 +89,29 @@ So `bitcoin_datadir` must be a folder only the relay uses. Do not point it at
 the data directory of a running node. `fetch.py` refuses to start if a
 `bitcoind` holds the folder's lock.
 
+State files (`relay_key.txt`, `fetch_token.txt`, `hash_cache.json`,
+`chain_height.json`, `peer_limits.json`) are kept beside the scripts; the
+systemd unit's `WorkingDirectory` is that directory.
+
+## Checking the config
+
+`relay.py --check-config -c config.yaml` validates every setting (port ranges,
+`relay.max_concurrent`, boolean switches, the data folder's existence) and
+exits 1 with one line naming the bad key, without starting the server. It is
+handy as an `ExecStartPre` or after editing `config.yaml`. `--version` prints
+the version.
+
+## Tests
+
+```bash
+pip install pytest
+python3 -m pytest -q
+```
+
+The suite uses only the stdlib and `pyyaml` beyond pytest; it starts local HTTP
+servers (a stub sharing phone and the relay itself) and leaves the repository's
+own state files untouched.
+
 ## License
 
 MIT
