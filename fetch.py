@@ -398,6 +398,9 @@ def bitcoind_holds(data_dir: Path) -> bool:
     """True when a running bitcoind has this folder as its data directory.
 
     Bitcoin Core keeps a write lock on <datadir>/.lock for as long as it runs.
+    That lock is flock(2), not a POSIX record lock, so the probe must use
+    fcntl.flock too: trying fcntl.lockf on the same file succeeds even while a
+    node holds it, and the guard would let a fetch wipe a live datadir.
     The relay's folder is a served copy, not a node's data directory: a fetch
     replaces chainstate and blocks, which must never happen under a live node.
     """
@@ -409,8 +412,8 @@ def bitcoind_holds(data_dir: Path) -> bool:
     except OSError:
         return True
     try:
-        fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.lockf(fd, fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
         return False
     except OSError:
         return True
