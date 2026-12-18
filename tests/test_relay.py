@@ -131,3 +131,142 @@ def test_cli_check_config_reports_ok_and_missing_datadir(tmp_path):
     bad_cfg = run_cli("--check-config", "-c", str(cfg_path), cwd=tmp_path)
     assert bad_cfg.returncode == 1
     assert "Config error" in bad_cfg.stderr and "server.port" in bad_cfg.stderr
+
+
+# --- /fetch request parsing and helpers -------------------------------------
+
+import io
+
+import share_auth
+
+
+class Headers(dict):
+    """Minimal email.message.Message-like lookup for read_request_body."""
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        (
+            {"key": "abcd-efgh-jklm-npqr", "host": "192.168.1.42"},
+            {"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "port": 8432, "no_filters": False},
+        ),
+        (
+            {"key": "ABCD EFGH JKLM NPQR", "host": " phone.lan ", "port": 9000, "noFilters": True},
+            {"key": "ABCDEFGHJKLMNPQR", "host": "phone.lan", "port": 9000, "no_filters": True},
+        ),
+    ],
+)
+def test_parse_fetch_request_accepts_valid_bodies(body, expected):
+    params, error = relay.parse_fetch_request(body)
+    assert error is None
+    assert params == expected
+
+
+@pytest.mark.parametrize(
+    "body, needle",
+    [
+        (["not", "an", "object"], "object"),
+        (None, "object"),
+        ({}, "key"),
+        ({"key": "short", "host": "192.168.1.42"}, "key"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": 5}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "--clean"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "-c"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "a b"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "http://192.168.1.42"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42/evil"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "999.1.1.1"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "a..b"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "fe80::1"}, "host"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "port": 0}, "port"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "port": 70000}, "port"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "port": "8432"}, "port"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "port": True}, "port"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "noFilters": "false"}, "noFilters"),
+        ({"key": "ABCDEFGHJKLMNPQR", "host": "192.168.1.42", "noFilters": 1}, "noFilters"),
+    ],
+)
+def test_parse_fetch_request_rejects_bad_fields(body, needle):
+    params, error = relay.parse_fetch_request(body)
+    assert params is None
+    assert error is not None and needle in error
+
+
+def test_read_request_body_bounds_and_validates_content_length():
+    body, status, error = relay.read_request_body(Headers(), io.BytesIO(b"ignored"))
+    assert (body, error) == (b"", None)
+
+    body, status, error = relay.read_request_body(Headers({"Content-Length": "5"}), io.BytesIO(b"hello"))
+    assert (body, status, error) == (b"hello", 200, None)
+
+    for bad in ("abc", "-1", "1.5", "1e3", ""):
+        body, status, error = relay.read_request_body(Headers({"Content-Length": bad}), io.BytesIO(b"x"))
+        assert body is None and status == 400 and "Content-Length" in error
+
+    stream = io.BytesIO(b"x" * 100)
+    body, status, error = relay.read_request_body(
+        Headers({"Content-Length": str(relay.MAX_FETCH_BODY + 1)}), stream
+    )
+    assert body is None and status == 413 and stream.tell() == 0
+
+    body, status, error = relay.read_request_body(Headers({"Content-Length": "10"}), io.BytesIO(b"short"))
+    assert body is None and status == 400 and "shorter" in error
+
+
+def test_build_fetch_command_uses_the_loaded_config_path(tmp_path):
+    cfg = tmp_path / "my relay.yaml"
+    cmd = relay.build_fetch_command(
+        host="192.168.1.42", port=9000, key="ABCDEFGHJKLMNPQR",
+        no_filters=True, config_path=cfg,
+    )
+    assert cmd[0] == sys.executable
+    assert cmd[1] == "-u"
+    assert Path(cmd[2]).is_absolute() and Path(cmd[2]).parent == ROOT
+    assert cmd[3] == "192.168.1.42"
+    assert "--port" in cmd and cmd[cmd.index("--port") + 1] == "9000"
+    assert "-c" in cmd and cmd[cmd.index("-c") + 1] == str(cfg.resolve())
+    assert "--key" in cmd and cmd[cmd.index("--key") + 1] == "ABCDEFGHJKLMNPQR"
+    assert cmd[-1] == "--no-filters"
+
+    plain = relay.build_fetch_command(
+        host="192.168.1.42", port=8432, key="ABCDEFGHJKLMNPQR",
+        no_filters=False, config_path=None,
+    )
+    assert "--no-filters" not in plain
+    assert plain[plain.index("-c") + 1] == "config.yaml"
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        (" 42%  3.2 GB/26.0 GB  5.1 MB/s  [12/300]  blk00000.dat 7%", (42, "42%  3.2 GB/26.0 GB  5.1 MB/s  [12/300]  blk00000.dat 7%")),
+        ("\r  0%  0 B/1.2 MB  0 KB/s  [0/3]  x        ", (0, "0%  0 B/1.2 MB  0 KB/s  [0/3]  x")),
+        ("100%  26.0 GB/26.0 GB  [300/300]  done", (100, "100%  26.0 GB/26.0 GB  [300/300]  done")),
+        (" 42% 3.2 GB/26.0 GB [12/300] " + "x" * 200, (42, None)),
+    ],
+)
+def test_parse_progress_line(line, expected):
+    parsed = relay.parse_progress_line(line)
+    assert parsed is not None
+    pct, text = parsed
+    assert pct == expected[0]
+    if expected[1] is None:
+        assert len(text) == 120
+    else:
+        assert text == expected[1]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "",
+        "Finished in 12s",
+        " 42% foo",
+        " 42% 3.2 GB/26.0 GB",
+        "142%  26.0 GB/26.0 GB  [300/300]",
+        "no percent [1/2]",
+    ],
+)
+def test_parse_progress_line_ignores_non_progress(line):
+    assert relay.parse_progress_line(line) is None
