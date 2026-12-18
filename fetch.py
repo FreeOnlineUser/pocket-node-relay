@@ -526,6 +526,8 @@ def main():
     parser.add_argument("-c", "--config", default="config.yaml", help="Config file path")
     parser.add_argument("--clean", action="store_true", help="Delete existing data before downloading")
     parser.add_argument("--full", action="store_true", help="Re-download all files (default: incremental, skip unchanged)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Check the phone, key and signed file list, then exit without writing anything")
     parser.add_argument("--parallel", "-j", type=_parallel_value, default=4, help="Parallel downloads (default: 4)")
     parser.add_argument("--key", required=True, help="The code shown under the sharing phone's QR")
     args = parser.parse_args()
@@ -572,6 +574,11 @@ def main():
         print(f"The phone's file list is not valid ({problem}). Nothing was changed.")
         sys.exit(1)
     total_size = sum(f["size"] for f in files)
+
+    if args.dry_run:
+        print(f"  Dry run: the phone's signed file list is valid; would fetch "
+              f"{len(files)} files ({format_bytes(total_size)}). Nothing was changed.")
+        return
 
     # Nothing live is touched until every file has arrived and passed its hash.
     # The new copy is built in its own generation folder beside the served one

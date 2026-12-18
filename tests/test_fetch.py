@@ -320,3 +320,36 @@ def test_fetch_failure_leaves_the_served_copy_untouched(tmp_path):
         assert [p.name for p in data_dir.iterdir() if p.name.startswith("gen-")] == [served.name]
     finally:
         good.stop()
+
+
+def test_fetch_dry_run_validates_without_touching_disk(tmp_path):
+    tools = _copied_fetch_tools(tmp_path)
+    data_dir = tmp_path / "relay-data"
+    cfg = _write_cfg(tmp_path / "config.yaml", data_dir)
+    stub = PhoneStub(dict(FILES), KEY).start()
+    try:
+        res = subprocess.run(
+            [sys.executable, str(tools / "fetch.py"), "127.0.0.1",
+             "--port", str(stub.port), "-c", str(cfg), "--key", KEY, "--dry-run"],
+            cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "Dry run" in res.stdout and f"{len(FILES)} files" in res.stdout
+        assert "Download complete" not in res.stdout
+        assert not data_dir.exists()
+        assert not (tools / "chain_height.json").exists()
+    finally:
+        stub.stop()
+
+    bad = PhoneStub({}, KEY, manifest={"files": [], "totalSize": 0}).start()
+    try:
+        res = subprocess.run(
+            [sys.executable, str(tools / "fetch.py"), "127.0.0.1",
+             "--port", str(bad.port), "-c", str(cfg), "--key", KEY, "--dry-run"],
+            cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
+        )
+        assert res.returncode == 1
+        assert "not valid" in res.stdout and "no chainstate/CURRENT" in res.stdout
+        assert not data_dir.exists()
+    finally:
+        bad.stop()

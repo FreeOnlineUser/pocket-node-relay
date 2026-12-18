@@ -44,6 +44,10 @@ curl -X POST http://<relay-ip>:8432/fetch \
 The fetch checks the phone's signature before it removes anything, and every
 file's hash as it arrives.
 
+To check the phone's code and signed file list without touching the data
+folder, run `fetch.py` with `--dry-run`: it connects, verifies the signature and
+validates the list, prints the file count and total size, and exits.
+
 ## Requirements
 
 - Linux (Debian 12 recommended)
