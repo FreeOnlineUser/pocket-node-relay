@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import copy
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -270,3 +270,50 @@ def test_parse_progress_line(line, expected):
 )
 def test_parse_progress_line_ignores_non_progress(line):
     assert relay.parse_progress_line(line) is None
+
+
+# --- state files and LAN address --------------------------------------------
+
+import ipaddress
+
+
+def test_pick_lan_ip_filters_and_prefers_private():
+    assert relay.pick_lan_ip(["127.0.0.1", "169.254.1.1", "0.0.0.0", "fe80::1", "192.168.1.5"]) == "192.168.1.5"
+    assert relay.pick_lan_ip(["8.8.8.8", "10.0.0.7"]) == "10.0.0.7"
+    assert relay.pick_lan_ip(["not-an-ip", "10.1.2.3"]) == "10.1.2.3"
+    assert relay.pick_lan_ip(["8.8.8.8"]) == "8.8.8.8"
+    assert relay.pick_lan_ip([]) is None
+    assert relay.pick_lan_ip(["127.0.0.1", "::1"]) is None
+
+
+def test_detect_lan_ip_returns_a_local_ipv4_or_none():
+    ip = relay.detect_lan_ip()
+    assert ip is None or ipaddress.IPv4Address(ip).is_loopback is False
+
+
+def test_get_chain_height_reads_state_beside_the_program_not_the_cwd(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setattr(relay, "BASE_DIR", state_dir)
+
+    bitcoin_dir = tmp_path / "data"
+    bitcoin_dir.mkdir()
+    assert relay.get_chain_height(bitcoin_dir) == 0
+
+    (state_dir / "chain_height.json").write_text(json.dumps({"chainHeight": 812345}))
+    assert relay.get_chain_height(bitcoin_dir) == 812345
+
+    # A stale file in the caller's cwd is ignored.
+    (other_cwd / "chain_height.json").write_text(json.dumps({"chainHeight": 111}))
+    assert relay.get_chain_height(bitcoin_dir) == 812345
+
+
+def test_get_chain_height_falls_back_to_debug_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(relay, "BASE_DIR", tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "debug.log").write_text("noise\nUpdateTip: new best=00 height=800123 version=0x200000\n")
+    assert relay.get_chain_height(data) == 800123

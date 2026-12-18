@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import threading
@@ -56,7 +57,7 @@ class PhoneStub:
             return json.dumps(self.manifest).encode()
         return json.dumps({
             "files": [
-                {"path": p, "size": len(b), "sha256": share_auth.hashlib.sha256(b).hexdigest()}
+                {"path": p, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()}
                 for p, b in self.files.items()
             ],
             "totalSize": sum(len(b) for b in self.files.values()),

@@ -29,6 +29,11 @@ import yaml
 
 import share_auth
 
+# chain_height.json and peer_limits.json live beside fetch.py/relay.py, the
+# same directory relay_key.txt and hash_cache.json use, whatever the caller's
+# working directory is.
+BASE_DIR = Path(__file__).resolve().parent
+
 # ---------------------------------------------------------------------------
 # Shared progress state for parallel downloads
 # ---------------------------------------------------------------------------
@@ -268,11 +273,13 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
             return
         limits = public_peer_limits(json.loads(body))
         if limits:
-            limits_file = Path("peer_limits.json")
+            limits_file = BASE_DIR / "peer_limits.json"
             existing = {}
             if limits_file.exists():
                 try:
-                    existing = json.loads(limits_file.read_text())
+                    loaded = json.loads(limits_file.read_text())
+                    if isinstance(loaded, dict):
+                        existing = loaded
                 except Exception:
                     pass
             merged = 0
@@ -288,7 +295,7 @@ def fetch_peer_limits(host: str, port: int, data_dir: Path, key: str):
                     if old is None or (isinstance(old, (int, float)) and value > old):
                         existing[key] = value
                         merged += 1
-            limits_file.write_text(json.dumps(public_peer_limits(existing), indent=2))
+            share_auth.write_json_atomic(limits_file, public_peer_limits(existing))
             if merged:
                 print(f"  Merged {merged} peer channel limits")
     except Exception:
@@ -612,11 +619,11 @@ def main():
 
         # Height and freshness describe the copy now served, so they are only
         # written once it is
-        Path("chain_height.json").write_text(json.dumps({
+        share_auth.write_json_atomic(BASE_DIR / "chain_height.json", {
             "chainHeight": info.get("chainHeight", 0),
             "version": info.get("version", "unknown"),
             "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }, indent=2))
+        })
     else:
         shutil.rmtree(stage, ignore_errors=True)
         print("  The served copy was left as it was")

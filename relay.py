@@ -35,6 +35,11 @@ __version__ = "0.1.0"
 
 logger = logging.getLogger("relay")
 
+# State shared with fetch.py lives beside the programs (relay_key.txt,
+# hash_cache.json, chain_height.json, peer_limits.json); systemd starts both
+# from this directory, but a manual run from elsewhere must not split them.
+BASE_DIR = Path(__file__).resolve().parent
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -128,10 +133,79 @@ def get_bitcoin_dir(cfg: dict) -> Path:
     return share_auth.live_dir(Path(cfg["bitcoin_datadir"]).expanduser())
 
 
+def _interface_ipv4(name: str) -> str | None:
+    """IPv4 address of one local interface, asked of the kernel directly."""
+    import fcntl
+    import struct
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        request = struct.pack("256s", name.encode()[:15])
+        reply = fcntl.ioctl(sock.fileno(), 0x8915, request)  # SIOCGIFADDR
+        return socket.inet_ntoa(reply[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def pick_lan_ip(addresses) -> str | None:
+    """The address a phone on the same LAN can reach, from candidates found locally."""
+    usable = []
+    for value in addresses:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if addr.version != 4 or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+            continue
+        usable.append(addr)
+    for addr in usable:
+        if addr.is_private:
+            return str(addr)
+    return str(usable[0]) if usable else None
+
+
+def _default_route_interface() -> str | None:
+    try:
+        lines = Path("/proc/net/route").read_text().splitlines()[1:]
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "00000000":
+            return fields[0]
+    return None
+
+
+def detect_lan_ip() -> str | None:
+    """LAN IPv4 without opening a route to any outside address.
+
+    The dashboard asks for this on every status poll, including from Tor
+    visitors whose reply omits it. The old socket to 8.8.8.8 only read the
+    local route table (UDP connect sends nothing) but fails on a host with no
+    default route and looks like a call to Google in a Tor-only relay.
+    """
+    iface = _default_route_interface()
+    if iface:
+        ip = _interface_ipv4(iface)
+        if ip and pick_lan_ip([ip]):
+            return ip
+    try:
+        names = [name for _, name in socket.if_nameindex()]
+    except OSError:
+        names = []
+    found = []
+    for name in names:
+        ip = _interface_ipv4(name)
+        if ip:
+            found.append(ip)
+    return pick_lan_ip(found)
+
+
 def get_chain_height(bitcoin_dir: Path) -> int:
     """Read chain height from saved fetch data or debug.log."""
     # First try chain_height.json (saved by fetch.py)
-    height_file = Path("chain_height.json")
+    height_file = BASE_DIR / "chain_height.json"
     if height_file.exists():
         try:
             data = json.loads(height_file.read_text())
@@ -666,18 +740,11 @@ setInterval(refreshStatus, 10000);
         bitcoin_dir = get_bitcoin_dir(cfg)
         manifest = build_manifest(bitcoin_dir)
 
-        # Get LAN IP
-        import socket
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("8.8.8.8", 80))
-            lan_ip = s.getsockname()[0]
-            s.close()
-        except Exception:
-            lan_ip = "unknown"
+        # Get LAN IP (only for local callers; Tor visitors do not see it)
+        lan_ip = (detect_lan_ip() or "unknown") if self._from_lan() else ""
 
         # Last fetched time
-        height_file = Path("chain_height.json")
+        height_file = BASE_DIR / "chain_height.json"
         last_fetched = None
         if height_file.exists():
             try:
@@ -686,16 +753,17 @@ setInterval(refreshStatus, 10000);
             except Exception:
                 pass
 
+        fs = self.server.fetch_status or {}
         status = {
             "fileCount": manifest["fileCount"],
             "totalSize": manifest["totalSize"],
-            "lanAddress": lan_ip if self._from_lan() else "",
+            "lanAddress": lan_ip,
             "onionAddress": self.server.onion_address,
             "lastFetched": last_fetched,
-            "fetchState": self.server.fetch_status.get("state", "idle") if self.server.fetch_status else "idle",
-            "fetchProgress": self.server.fetch_status.get("progress", "") if self.server.fetch_status else "",
-            "fetchPercent": self.server.fetch_status.get("percent", 0) if self.server.fetch_status else 0,
-            "fetchError": self.server.fetch_status.get("error", "") if self.server.fetch_status else "",
+            "fetchState": fs.get("state", "idle"),
+            "fetchProgress": fs.get("progress", ""),
+            "fetchPercent": fs.get("percent", 0),
+            "fetchError": fs.get("error", ""),
         }
         self._send_json(200, status)
 
@@ -797,7 +865,7 @@ setInterval(refreshStatus, 10000);
 
     def _serve_peer_limits(self):
         """Serve cached peer channel minimums (relay learns from connected phones)."""
-        limits_file = Path("peer_limits.json")
+        limits_file = BASE_DIR / "peer_limits.json"
         if limits_file.exists():
             try:
                 data = json.loads(limits_file.read_text())
@@ -936,7 +1004,7 @@ class RelayHTTPServer(ThreadingMixIn, HTTPServer):
         self.fetch_lock = threading.Lock()
         self.onion_address = None
         self.fetch_status = None
-        self.state_dir = Path(state_dir) if state_dir is not None else Path(__file__).resolve().parent
+        self.state_dir = Path(state_dir) if state_dir is not None else BASE_DIR
         here = self.state_dir
         # Phones need this code (it's in the startup QR) to accept the relay's files
         self.share_code = share_auth.load_or_create_secret(here / "relay_key.txt", share_auth.new_code)
@@ -1029,7 +1097,7 @@ def main():
     # Start server
     server = RelayHTTPServer(
         (host, port), RelayHandler, relay_config=cfg,
-        config_path=config_path.resolve(), state_dir=Path(__file__).resolve().parent,
+        config_path=config_path.resolve(), state_dir=BASE_DIR,
     )
 
     # Hash everything once in the background so the first phone doesn't wait
