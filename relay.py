@@ -37,12 +37,85 @@ logger = logging.getLogger("relay")
 # Config
 # ---------------------------------------------------------------------------
 
+class ConfigError(ValueError):
+    """The config file cannot be used as written."""
+
+
+LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+
+
+def _mapping(value, name: str) -> dict:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{name} must be a mapping of keys to values")
+    return value
+
+
+def _port(value, name: str) -> None:
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ConfigError(f"{name} must be an integer between 1 and 65535")
+
+
+def validate_config(cfg) -> dict:
+    """Check every setting the relay reads, naming the key and the reason."""
+    cfg = _mapping(cfg, "config")
+    for section in ("server", "relay", "tor"):
+        if cfg.get(section) is None:
+            cfg[section] = {}
+
+    datadir = cfg.get("bitcoin_datadir")
+    if not isinstance(datadir, str) or not datadir.strip():
+        raise ConfigError("bitcoin_datadir must be a non-empty path")
+
+    server = _mapping(cfg["server"], "server")
+    host = server.get("host", "127.0.0.1")
+    if not isinstance(host, str) or not host.strip():
+        raise ConfigError("server.host must be a non-empty string")
+    _port(server.get("port", 8432), "server.port")
+
+    relay_cfg = _mapping(cfg["relay"], "relay")
+    max_concurrent = relay_cfg.get("max_concurrent", 4)
+    if type(max_concurrent) is not int or max_concurrent < 1:
+        raise ConfigError("relay.max_concurrent must be an integer >= 1")
+    if "version" in relay_cfg and not isinstance(relay_cfg["version"], str):
+        raise ConfigError("relay.version must be a string")
+
+    tor = _mapping(cfg["tor"], "tor")
+    if "enabled" in tor and type(tor["enabled"]) is not bool:
+        raise ConfigError("tor.enabled must be true or false")
+    if "hidden_service_port" in tor:
+        _port(tor["hidden_service_port"], "tor.hidden_service_port")
+    if "hidden_service_dir" in tor:
+        hs_dir = tor["hidden_service_dir"]
+        if not isinstance(hs_dir, str) or not hs_dir.strip():
+            raise ConfigError("tor.hidden_service_dir must be a non-empty path")
+
+    level = cfg.get("log_level", "INFO")
+    if not isinstance(level, str) or level.upper() not in LOG_LEVELS:
+        raise ConfigError("log_level must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL")
+
+    return cfg
+
+
 def load_config(path: str = "config.yaml") -> dict:
-    if not os.path.exists(path):
-        logger.error(f"Config file not found: {path}")
-        sys.exit(1)
-    with open(path) as f:
-        return yaml.safe_load(f)
+    try:
+        with open(path) as f:
+            cfg = yaml.safe_load(f)
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e.strerror or e}") from e
+    except yaml.YAMLError as e:
+        detail = str(e).splitlines()[0] if str(e) else type(e).__name__
+        raise ConfigError(f"{path} is not valid YAML: {detail}") from e
+    return validate_config(cfg)
+
+
+def _port_arg(value: str) -> int:
+    try:
+        port = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"port must be an integer 1-65535, got {value!r}")
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError(f"port must be 1-65535, got {port}")
+    return port
 
 # ---------------------------------------------------------------------------
 # Bitcoind helpers
@@ -777,10 +850,25 @@ def main():
     parser = argparse.ArgumentParser(description="Pocket Node Relay Server")
     parser.add_argument("-c", "--config", default="config.yaml", help="Config file path")
     parser.add_argument("--host", default=None, help="Override bind host")
-    parser.add_argument("--port", type=int, default=None, help="Override bind port")
+    parser.add_argument("--port", type=_port_arg, default=None, help="Override bind port")
+    parser.add_argument("--version", action="version", version=f"Pocket Node Relay {__version__}")
+    parser.add_argument("--check-config", action="store_true", help="Validate the config and exit")
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    config_path = Path(args.config).expanduser()
+    try:
+        cfg = load_config(str(config_path))
+    except ConfigError as e:
+        print(f"Config error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.check_config:
+        datadir = get_bitcoin_dir(cfg)
+        if not datadir.exists():
+            print(f"Config error: bitcoin_datadir does not exist: {datadir}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Config OK: {config_path} (serving {datadir})")
+        sys.exit(0)
 
     # Logging
     log_level = cfg.get("log_level", "INFO").upper()
@@ -802,8 +890,8 @@ def main():
         logger.warning("The relay will start but has nothing to serve until a copy is fetched from a phone (POST /fetch).")
 
     # Server config
-    host = args.host or cfg.get("server", {}).get("host", "127.0.0.1")
-    port = args.port or cfg.get("server", {}).get("port", 8432)
+    host = args.host if args.host is not None else cfg["server"].get("host", "127.0.0.1")
+    port = args.port if args.port is not None else cfg["server"].get("port", 8432)
 
     # Show startup info
     height = get_chain_height(bitcoin_dir)
